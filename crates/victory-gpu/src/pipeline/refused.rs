@@ -225,6 +225,11 @@ pub(crate) fn failed(
     error: &windows::core::Error,
     code: &[&[u8]],
 ) {
+    // A compile deferred by `crate::memguard` is retried later by `pipeline::make`;
+    // never poison `SEEN` or log a permanent host refusal for a synthetic deferral.
+    if crate::memguard::deferred() {
+        return;
+    }
     let key = key(shaders);
     let hr = error.code().0 as u32;
     let host = crate::host::host();
@@ -284,7 +289,7 @@ pub(crate) fn retry(
     code: &[&[u8]],
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> Option<ID3D12PipelineState> {
-    if !retry_on() || !lacks(code).is_empty() {
+    if crate::memguard::deferred() || !retry_on() || !lacks(code).is_empty() {
         return None;
     }
     let made = create();
@@ -322,5 +327,36 @@ pub(crate) fn summary(always: bool) {
             "pipeline failures: {failed} host pipelines failed ({}), {untranslated} shaders do not translate",
             if reasons.is_empty() { "none" } else { &reasons }
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_memguard_deferral_never_poisons_refused_registry() {
+        let shader = std::sync::Arc::new(Shader {
+            hash: "memguard_deferred_test_mesh_hash".to_owned(),
+            stage: "mesh",
+            container: Vec::new(),
+            ambient: None,
+            mirror: None,
+            translated: std::sync::OnceLock::new(),
+            masked: false,
+            masked_twin: std::sync::OnceLock::new(),
+        });
+        let shaders = [shader];
+        let k = key(&shaders);
+
+        crate::memguard::take_deferred();
+        crate::memguard::refuse_compile("mesh test", crate::memguard::Verdict::Commit, None);
+        assert!(crate::memguard::deferred());
+        failed("mesh", &shaders, &crate::memguard::refusal(), &[]);
+        assert!(
+            seen(|s| !s.keys.contains(&k)),
+            "deferred compile must not be recorded as a permanent host refusal"
+        );
+        assert!(crate::memguard::take_deferred());
     }
 }

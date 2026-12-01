@@ -1927,7 +1927,7 @@ mod tests {
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.make_with(|| {
             // What the gate does on this thread when it will not start a compile.
-            let low = Some(crate::memguard::Figures { physical: 1 << 35, free_physical: 1 << 36, free_commit: 1 << 30 });
+            let low = Some(crate::memguard::Figures { physical: 1 << 35, free_physical: 1 << 36, free_commit: 1 << 30, commit_growth: 0 });
             crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, low);
             None
         });
@@ -1988,7 +1988,7 @@ mod tests {
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(150));
                 p.make_with(|| {
-                    let low = Some(crate::memguard::Figures { physical: 1 << 35, free_physical: 1 << 36, free_commit: 1 << 30 });
+                    let low = Some(crate::memguard::Figures { physical: 1 << 35, free_physical: 1 << 36, free_commit: 1 << 30, commit_growth: 0 });
                     crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, low);
                     None
                 });

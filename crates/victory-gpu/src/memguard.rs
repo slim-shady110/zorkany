@@ -38,8 +38,11 @@ pub(crate) struct Figures {
     pub(crate) physical: u64,
     /// Physical memory available now.
     pub(crate) free_physical: u64,
-    /// Commit that can still be promised (the commit limit less the commit).
+    /// Commit that can still be promised right now (the commit limit less the commit).
     pub(crate) free_commit: u64,
+    /// Verified active expandable-pagefile growth headroom (`0` if disabled,
+    /// fixed-size, or no active volume has free space above its safety reserve).
+    pub(crate) commit_growth: u64,
 }
 
 /// What must remain free after a compile starts (0: not checked).
@@ -99,6 +102,11 @@ pub(crate) fn floors_of(physical_mb: Option<&str>, commit_mb: Option<&str>) -> F
 /// pressure compiles go one at a time rather than not at all. The margin is a
 /// hard one against the driver's uncatchable abort.
 const LONE_COMMIT_FLOOR_MB: u64 = 1536;
+/// Hard raw-commit floor (`512 MiB`) required even when an active expandable
+/// pagefile has verified free disk headroom, so a lone compile never starts
+/// on the brink of an uncatchable allocation abort before Windows extends the
+/// pagefile.
+const LONE_RAW_COMMIT_FLOOR: u64 = 512 << 20;
 
 fn lone_floor() -> u64 {
     static LONE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -113,12 +121,22 @@ fn lone_floor() -> u64 {
 
 /// Whether a compile may start with none running, expected to take
 /// `expected` bytes: the floors of [`decide`], except that commit is enough
-/// when `expected` more still leaves `lone` (`0`: [`decide`] alone).
+/// when `expected` more still leaves `lone` (`0`: [`decide`] alone), either
+/// directly in current raw commit or with verified active pagefile growth
+/// while keeping at least [`LONE_RAW_COMMIT_FLOOR`] (`512 MiB`) of raw commit.
 pub(crate) fn decide_alone(expected: u64, figures: Option<Figures>, floors: Floors, lone: u64) -> Verdict {
     let verdict = decide(0, figures, floors);
     match (verdict, figures) {
-        (Verdict::Commit, Some(f)) if lone > 0 && f.free_commit.saturating_sub(expected) >= lone => {
-            decide(0, Some(Figures { free_commit: u64::MAX, ..f }), floors)
+        (Verdict::Commit, Some(f)) if lone > 0 => {
+            let raw_ok = f.free_commit.saturating_sub(expected) >= lone;
+            let expandable_ok = f.commit_growth > 0
+                && f.free_commit >= LONE_RAW_COMMIT_FLOOR
+                && f.free_commit.saturating_add(f.commit_growth).saturating_sub(expected) >= lone;
+            if raw_ok || expandable_ok {
+                decide(0, Some(Figures { free_commit: u64::MAX, ..f }), floors)
+            } else {
+                verdict
+            }
         }
         _ => verdict,
     }
@@ -147,7 +165,12 @@ pub(crate) fn decide(size: u64, figures: Option<Figures>, floors: Floors) -> Ver
 /// The system's figures now (`crate::residency`'s own query).
 pub(crate) fn figures_now() -> Option<Figures> {
     let m = crate::residency::memory_status()?;
-    Some(Figures { physical: m.ullTotalPhys, free_physical: m.ullAvailPhys, free_commit: m.ullAvailPageFile })
+    Some(Figures {
+        physical: m.ullTotalPhys,
+        free_physical: m.ullAvailPhys,
+        free_commit: m.ullAvailPageFile,
+        commit_growth: crate::residency::active_commit_growth(&m),
+    })
 }
 
 /// The floors of this run.
@@ -187,6 +210,7 @@ pub(crate) fn refuse_compile(what: &str, verdict: Verdict, figures: Option<Figur
             so_far = n,
             free_physical_mb = figures.map_or(0, |f| f.free_physical >> 20),
             free_commit_mb = figures.map_or(0, |f| f.free_commit >> 20),
+            commit_growth_mb = figures.map_or(0, |f| f.commit_growth >> 20),
             reason = verdict.text(),
             "memory guard: a compile is put off (it is made again later; the process goes on)"
         );
@@ -221,7 +245,11 @@ mod tests {
     const GB: u64 = 1 << 30;
 
     fn figures(free_physical: u64, free_commit: u64) -> Option<Figures> {
-        Some(Figures { physical: 31 * GB, free_physical, free_commit })
+        Some(Figures { physical: 31 * GB, free_physical, free_commit, commit_growth: 0 })
+    }
+
+    fn figures_with_growth(free_physical: u64, free_commit: u64, commit_growth: u64) -> Option<Figures> {
+        Some(Figures { physical: 31 * GB, free_physical, free_commit, commit_growth })
     }
 
     fn floors() -> Floors {
@@ -288,6 +316,29 @@ mod tests {
         // Above the floor nothing changes.
         assert_eq!(super::decide_alone(GB, figures(8 * GB, 20 * GB), floors(), lone), Verdict::Allow);
         assert_eq!(super::decide_alone(GB, None, floors(), lone), Verdict::Allow);
+    }
+
+    #[test]
+    fn active_pagefile_growth_admits_a_serialized_lone_compile_above_hard_raw_floor() {
+        let lone = 1536 * MB;
+        // 1.7 GB raw free commit (transient new-area exploration), 1 GB expected compile:
+        // without active pagefile growth it is refused; with verified active growth it is admitted.
+        assert_eq!(super::decide_alone(GB, figures(8 * GB, 1740 * MB), floors(), lone), Verdict::Commit);
+        assert_eq!(
+            super::decide_alone(GB, figures_with_growth(8 * GB, 1740 * MB, 8 * GB), floors(), lone),
+            Verdict::Allow
+        );
+        // Hard 512 MiB raw-commit floor still blocks even with large active pagefile growth.
+        assert_eq!(
+            super::decide_alone(GB, figures_with_growth(8 * GB, 511 * MB, 16 * GB), floors(), lone),
+            Verdict::Commit
+        );
+        assert_eq!(
+            super::decide_alone(GB, figures_with_growth(8 * GB, 512 * MB, 4 * GB), floors(), lone),
+            Verdict::Allow
+        );
+        // Parallel compiles (`decide`) never spend pagefile growth — they stay strictly serialized under 4 GB raw commit.
+        assert_eq!(decide(GB, figures_with_growth(8 * GB, 1740 * MB, 16 * GB), floors()), Verdict::Commit);
     }
 
     #[test]

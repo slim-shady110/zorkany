@@ -394,11 +394,12 @@ fn line(g: &Gate) {
     tracing::info!(
         n,
         pressured = crate::residency::pressured(),
-        "compile memory: process {} MB private, {} MB in memory; the PC has {} MB free and {} MB left to commit; buffer mirror span {} MB, texture staging {} MB; compiles: {text}",
+        "compile memory: process {} MB private, {} MB in memory; the PC has {} MB free and {} MB left to commit (+ {} MB active pagefile growth); buffer mirror span {} MB, texture staging {} MB; compiles: {text}",
         mb(p.private),
         mb(p.working),
         sys.map_or(0, |f| mb(f.free_physical)),
         sys.map_or(0, |f| mb(f.free_commit)),
+        sys.map_or(0, |f| mb(f.commit_growth)),
         mb(crate::shadow::live_span_bytes()),
         mb(crate::texture::live_staging_bytes()),
     );
@@ -411,7 +412,7 @@ mod tests {
     const GB: u64 = 1 << 30;
 
     fn figures(free_physical: u64, free_commit: u64) -> Option<Figures> {
-        Some(Figures { physical: 31 * GB, free_physical, free_commit })
+        Some(Figures { physical: 31 * GB, free_physical, free_commit, commit_growth: 0 })
     }
 
     fn floors() -> Floors {
@@ -464,6 +465,11 @@ mod tests {
         assert_eq!(admit(figures(40 * GB, 2 * GB), floors(), 0, GB, false), Verdict::Commit);
         // And a second compile is held to the full floor.
         assert_eq!(admit(figures(40 * GB, 4 * GB - 1), floors(), 1, GB, false), Verdict::Commit);
+        // Active pagefile growth lets one serialized compile through at 1.7 GB raw commit,
+        // while still holding a second concurrent compile to the raw 4 GB floor.
+        let expandable = Some(Figures { physical: 24 * GB, free_physical: 8 * GB, free_commit: 1740 * MB, commit_growth: 10 * GB });
+        assert_eq!(admit(expandable, floors(), 0, GB, false), Verdict::Allow);
+        assert_eq!(admit(expandable, floors(), 1, GB, false), Verdict::Commit);
     }
 
     #[test]

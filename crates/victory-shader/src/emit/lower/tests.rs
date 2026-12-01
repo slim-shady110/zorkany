@@ -1141,3 +1141,91 @@ fn divergent_broadcast_quad_read_is_guarded() {
     l.quad_read(x, [0, 1, 2, 3]);
     assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
 }
+
+#[test]
+fn sampled_marks_dedup_eliminates_repeats_in_same_and_dominated_blocks_only() {
+    use super::{Lower, SAMPLED_MARKS_HERE, block_dominates};
+    // Pure dominance checks on a diamond CFG: 0 -> {1, 2} -> 3.
+    let idom = [0usize, 0, 0, 0];
+    assert!(block_dominates(&idom, 0, 0));
+    assert!(block_dominates(&idom, 0, 1));
+    assert!(block_dominates(&idom, 0, 3));
+    assert!(!block_dominates(&idom, 1, 2), "sibling branches do not dominate each other");
+    assert!(!block_dominates(&idom, 1, 3), "branch arm does not dominate join");
+
+    // End-to-end Lower test with SAMPLED_MARKS enabled on a multi-block shader.
+    let words = [
+        0x7E02_0281, // v_mov_b32 v1, 1
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0001, // s_cbranch_execz
+        0x7E04_0282, // v_mov_b32 v2, 1
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code,
+    };
+    let p = ir::build(&native.code, false, 16).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    let bad = std::collections::HashMap::new();
+    let was = SAMPLED_MARKS_HERE.replace(Some(true));
+    let mut l = Lower::new(&parts, &bad);
+    l.cur_ir = 0;
+    let idx_a = l.s.m.i32(42);
+    let idx_b = l.s.m.i32(99);
+    // Texture2D SRV (kind=2, no UAV bit 0x1000).
+    let h_a1 = l.heap_handle_noted(idx_a, false, false, (2, 0), false);
+    let h_a2 = l.heap_handle_noted(idx_a, false, false, (2, 0), false);
+    let h_b = l.heap_handle_noted(idx_b, false, false, (2, 0), false);
+
+    // Same constant handle marked 3 times in block 0 -> only 1 u251 atomic!
+    l.mark_sampled(h_a1);
+    l.mark_sampled(h_a1);
+    l.mark_sampled(h_a2);
+    assert_eq!(l.s.m.call_args("dx.op.atomicBinOp.i32").count(), 1);
+
+    // Dominated block 1 sampling handle A again -> still 1!
+    if p.blocks.len() > 1 {
+        l.cur_ir = 1;
+        l.mark_sampled(h_a1);
+        assert_eq!(l.s.m.call_args("dx.op.atomicBinOp.i32").count(), 1);
+    }
+
+    // Distinct handle B in block 1 -> emits a 2nd mark (lossless for unique handles)!
+    l.mark_sampled(h_b);
+    assert_eq!(l.s.m.call_args("dx.op.atomicBinOp.i32").count(), 2);
+
+    // Returning to block 0 (NOT dominated by block 1) and sampling B -> emits a 3rd mark!
+    if p.blocks.len() > 1 {
+        l.cur_ir = 0;
+        l.mark_sampled(h_b);
+        assert_eq!(l.s.m.call_args("dx.op.atomicBinOp.i32").count(), 3);
+    }
+    SAMPLED_MARKS_HERE.set(was);
+}

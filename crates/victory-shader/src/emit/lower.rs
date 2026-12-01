@@ -304,6 +304,34 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum MarkKey {
+    Const(i64),
+    Val(V),
+}
+
+/// Pure dominance check: returns `true` if `dom` dominates `block` in `idom`.
+pub(super) fn block_dominates(idom: &[usize], dom: usize, block: usize) -> bool {
+    if dom == block {
+        return true;
+    }
+    let mut cur = block;
+    for _ in 0..idom.len() {
+        if cur >= idom.len() || cur == 0 {
+            return false;
+        }
+        let next = idom[cur];
+        if next == dom {
+            return true;
+        }
+        if next == cur || next == usize::MAX {
+            return false;
+        }
+        cur = next;
+    }
+    false
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -363,6 +391,11 @@ struct Lower<'a> {
     /// Texture handles the image instruction being lowered read, marked
     /// after it.
     pending_marks: Vec<V>,
+    /// Already-marked `(MarkKey, per_lane)` entries mapped to the IR blocks
+    /// where `mark_sampled` emitted a mark, so repeated samples of the same
+    /// texture handle within a block or in any dominated block skip duplicate
+    /// `WaveIsFirstLane` + `u251` VRAM load/atomic sequences losslessly.
+    sampled_marks_done: HashMap<(MarkKey, bool), Vec<usize>>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -1563,6 +1596,7 @@ impl<'a> Lower<'a> {
             handles: HashMap::new(),
             heap_indices: HashMap::new(),
             pending_marks: Vec::new(),
+            sampled_marks_done: HashMap::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -8164,17 +8198,51 @@ impl<'a> Lower<'a> {
         h
     }
 
+    /// Lazily computes `self.idom` and returns whether IR block `dom` dominates `block`.
+    fn ir_dominates(&mut self, dom: usize, block: usize) -> bool {
+        if dom == block {
+            return true;
+        }
+        if self.idom.is_none() {
+            let p = self.x.p;
+            let order = crate::ir::reverse_postorder(&p.blocks);
+            let mut rpo = vec![usize::MAX; p.blocks.len()];
+            for (pos, &b) in order.iter().enumerate() {
+                rpo[b] = pos;
+            }
+            self.idom = Some(crate::ir::idoms(&p.blocks, &order, &rpo));
+        }
+        block_dominates(self.idom.as_ref().expect("made above"), dom, block)
+    }
+
     /// With [`sampled_marks_on`]: sets the bit of the heap slot that texture
     /// handle `h` was picked from in [`super::shader::SLOT_SAMPLED`]. For
     /// wave-uniform handles (`!per_lane`, the vast majority of texture
     /// samples), only the first active lane in the wave runs (`WaveIsFirstLane`),
     /// cutting shader ALU and L1/L2 traffic by 32x. The dword is read first,
-    /// and the atomic OR runs only for a bit not set yet.
+    /// and the atomic OR runs only for a bit not set yet. Repeated samples of
+    /// the same `(key, per_lane)` in the same IR block or any block dominated
+    /// by an earlier mark are skipped losslessly.
     fn mark_sampled(&mut self, h: V) {
         use super::shader::{SAMPLED_MARKS, SLOT_SAMPLED};
         let Some(&(index, per_lane)) = self.heap_indices.get(&h) else {
             return;
         };
+        let key = self.s.m.int_value(index).map_or(MarkKey::Val(index), MarkKey::Const);
+        let cur_ir = self.cur_ir;
+        if let Some(prev_blocks) = self.sampled_marks_done.get(&(key, per_lane)) {
+            if prev_blocks.contains(&cur_ir) {
+                return;
+            }
+            let prev_copy: Vec<usize> = prev_blocks.clone();
+            if prev_copy.into_iter().any(|dom| self.ir_dominates(dom, cur_ir)) {
+                return;
+            }
+        }
+        self.sampled_marks_done
+            .entry((key, per_lane))
+            .or_default()
+            .push(cur_ir);
         let wave_at = if !per_lane {
             let first = self.s.op(self.cur, "waveIsFirstLane", Attr::NoUnwind, self.s.t.i1, 110, &[]);
             self.s.flags |= flags::WAVE_OPS;

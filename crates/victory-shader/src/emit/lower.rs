@@ -387,6 +387,461 @@ pub(super) fn uav_written_before(p: &Program) -> Vec<bool> {
     uav_in
 }
 
+thread_local! {
+    /// Test override for [`mesh_dyn_counts`].
+    #[cfg(test)]
+    pub(super) static TEST_MESH_DYN_COUNTS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Dynamic mesh output counts (`VICTORY_MESH_DYN_COUNTS`, default ON; `"0"`
+/// reverts to static `SetMeshOutputCounts(max_vertices, max_primitives)`).
+pub(super) fn mesh_dyn_counts() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_MESH_DYN_COUNTS.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_DYN_COUNTS").is_none_or(|v| v != "0"))
+}
+
+/// Verified plan for emitting dynamic `SetMeshOutputCounts` from a mesh
+/// shader's single `s_sendmsg(GS_ALLOC_REQ)` at a threadgroup-uniform,
+/// once-executed block dominating every mesh output export.
+struct MeshDynPlan {
+    host_b: usize,
+    insert_before: usize,
+    m0_val: Value,
+    /// Pure `Fields::Sop` instructions from `alloc_b` needed to rematerialize
+    /// `m0_val` at `(host_b, insert_before)` in topological order.
+    remat: Vec<(usize, usize)>,
+}
+
+/// Analyses a mesh shader's CFG and SSA values to decide if dynamic
+/// `SetMeshOutputCounts` from `GS_ALLOC_REQ` (`m0 = verts | prims << 12`) is
+/// provably uniform, non-looping, and dominating all exports. Returns `None`
+/// on any complex/divergent CFG so the caller falls back cleanly to static
+/// maxima.
+fn plan_mesh_dyn_counts(
+    p: &Program,
+    st: &Structured,
+    io: &Io,
+    res: &Resources,
+) -> Option<MeshDynPlan> {
+    if !mesh_dyn_counts() {
+        return None;
+    }
+    let n = p.blocks.len();
+    if n == 0 || p.blocks.iter().any(|b| matches!(b.exit, crate::ir::Exit::Indirect)) {
+        return None;
+    }
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut rpo = vec![usize::MAX; n];
+    for (pos, &b) in order.iter().enumerate() {
+        rpo[b] = pos;
+    }
+    let idom = crate::ir::idoms(&p.blocks, &order, &rpo);
+
+    // 1) Require exactly ONE reachable `s_sendmsg(GS_ALLOC_REQ)` in the shader.
+    let mut alloc_sites = Vec::new();
+    let mut exp_blocks = Vec::new();
+    for &b in &order {
+        let mut has_exp = false;
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            if inst.name() == "s_sendmsg"
+                && matches!(inst.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
+            {
+                alloc_sites.push((b, i));
+            }
+            if matches!(inst.fields, Fields::Exp { .. }) {
+                has_exp = true;
+            }
+        }
+        if has_exp {
+            exp_blocks.push(b);
+        }
+    }
+    if alloc_sites.len() != 1 || exp_blocks.is_empty() {
+        return None;
+    }
+    let (alloc_b, alloc_i) = alloc_sites[0];
+    let m0_val = p.blocks[alloc_b].insts[alloc_i].read(Reg::S(crate::ir::M0))?;
+
+    // 2) Build SSA def tables & TG-uniformity checker.
+    let all_lane = all_lane_blocks_of(st, false)?;
+    let regions = analysis::control_regions(st, false)?;
+    let every_thread = every_thread_blocks(st)?;
+    let io_inputs: HashMap<Value, Input> = io.inputs.iter().copied().collect();
+    let param_vals: HashSet<Value> = res.params.iter().map(|&(v, _, _)| v).collect();
+    let mut def_inst: HashMap<Value, (usize, usize)> = HashMap::new();
+    let mut def_phi: HashMap<Value, (usize, usize)> = HashMap::new();
+    for &b in &order {
+        for (pi, phi) in p.blocks[b].phis.iter().enumerate() {
+            def_phi.insert(phi.value, (b, pi));
+        }
+        for (ii, inst) in p.blocks[b].insts.iter().enumerate() {
+            for &(_, v) in &inst.writes {
+                def_inst.insert(v, (b, ii));
+            }
+        }
+    }
+    let input_regs: HashMap<Value, Reg> = p.inputs.iter().map(|&(r, v)| (v, r)).collect();
+
+    fn check_tg_uniform(
+        v: Value,
+        p: &Program,
+        all_lane: &[bool],
+        every_thread: &[bool],
+        io_inputs: &HashMap<Value, Input>,
+        param_vals: &HashSet<Value>,
+        input_regs: &HashMap<Value, Reg>,
+        def_inst: &HashMap<Value, (usize, usize)>,
+        def_phi: &HashMap<Value, (usize, usize)>,
+        memo: &mut HashMap<Value, bool>,
+        visiting: &mut HashSet<Value>,
+    ) -> bool {
+        if let Some(&ok) = memo.get(&v) {
+            return ok;
+        }
+        if memo.len() > 128 || !visiting.insert(v) {
+            return false;
+        }
+        let ok = if let Some(&inp) = io_inputs.get(&v) {
+            matches!(inp, Input::GroupId(_) | Input::MeshGroup)
+        } else if param_vals.contains(&v) {
+            true
+        } else if input_regs.contains_key(&v) {
+            false
+        } else if let Some(&(pb, pi)) = def_phi.get(&v) {
+            if !every_thread[pb] {
+                false
+            } else {
+                p.blocks[pb].phis[pi].args.iter().all(|&arg| {
+                    check_tg_uniform(
+                        arg,
+                        p,
+                        all_lane,
+                        every_thread,
+                        io_inputs,
+                        param_vals,
+                        input_regs,
+                        def_inst,
+                        def_phi,
+                        memo,
+                        visiting,
+                    )
+                })
+            }
+        } else if let Some(&(db, di)) = def_inst.get(&v) {
+            let inst = &p.blocks[db].insts[di];
+            let name = inst.name();
+            let allowed = match &inst.fields {
+                Fields::Sop { .. } => {
+                    !matches!(
+                        name,
+                        "s_getpc_b64" | "s_memtime" | "s_memrealtime" | "s_getreg_b32"
+                    ) && !inst.reads.iter().any(|&(r, _)| {
+                        matches!(
+                            r,
+                            Reg::S(c) if c == EXEC || c == EXEC + 1 || c == crate::ir::VCC || c == crate::ir::VCC + 1
+                        )
+                    })
+                }
+                Fields::Smem { .. } => !is_uav_write(inst),
+                Fields::Valu(vf) => {
+                    all_lane[db]
+                        && vf.dpp.is_none()
+                        && !name.starts_with("v_mbcnt")
+                        && !name.starts_with("v_permlane")
+                        && !name.starts_with("v_readlane")
+                        && !name.starts_with("v_writelane")
+                }
+                Fields::Buffer { .. } | Fields::Flat { .. } | Fields::Image { .. } => {
+                    all_lane[db] && !is_uav_write(inst)
+                }
+                _ => false,
+            };
+            allowed
+                && inst
+                    .reads
+                    .iter()
+                    .filter(|&&(r, _)| !matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1))
+                    .all(|&(_, rv)| {
+                        check_tg_uniform(
+                            rv,
+                            p,
+                            all_lane,
+                            every_thread,
+                            io_inputs,
+                            param_vals,
+                            input_regs,
+                            def_inst,
+                            def_phi,
+                            memo,
+                            visiting,
+                        )
+                    })
+        } else {
+            false
+        };
+        visiting.remove(&v);
+        memo.insert(v, ok);
+        ok
+    }
+
+    let mut memo = HashMap::new();
+    let mut visiting = HashSet::new();
+    let mut is_uniform = |v: Value| -> bool {
+        check_tg_uniform(
+            v,
+            p,
+            &all_lane,
+            &every_thread,
+            &io_inputs,
+            &param_vals,
+            &input_regs,
+            &def_inst,
+            &def_phi,
+            &mut memo,
+            &mut visiting,
+        )
+    };
+
+    if !is_uniform(m0_val) {
+        return None;
+    }
+
+    // Helper: true iff `b` is on no cycle (can execute at most once).
+    let not_in_cycle = |start: usize| -> bool {
+        let mut seen = vec![false; n];
+        let mut stack = p.blocks[start].exit.successors();
+        while let Some(u) = stack.pop() {
+            if u == start {
+                return false;
+            }
+            if u < n && !seen[u] {
+                seen[u] = true;
+                stack.extend(p.blocks[u].exit.successors());
+            }
+        }
+        true
+    };
+
+    // Helper: true iff `b` is reached uniformly by the whole threadgroup at most once.
+    let block_is_tg_uniform = |b: usize, check_u: &mut dyn FnMut(Value) -> bool| -> bool {
+        if !not_in_cycle(b) || !all_lane[b] {
+            return false;
+        }
+        if every_thread[b] {
+            return true;
+        }
+        // Any enclosing branch region must be a scalar `s_cbranch_scc*` whose
+        // condition is TG-uniform (e.g., uniform early-out meshlet cull).
+        regions.iter().all(|(branch_b, region)| {
+            if !region[b] {
+                return true;
+            }
+            let Some(last) = p.blocks[*branch_b].insts.last() else {
+                return false;
+            };
+            matches!(last.name(), "s_cbranch_scc0" | "s_cbranch_scc1")
+                && last.read(Reg::Scc).is_some_and(&mut *check_u)
+        })
+    };
+
+    let dominates_all_exports =
+        |b: usize| -> bool { exp_blocks.iter().all(|&eb| block_dominates(&idom, b, eb)) };
+
+    // Helper: check if `branch_b`'s terminator is a per-wave/per-lane guard
+    // (NOT a uniform meshlet-cull branch).
+    let is_wave_or_lane_guard = |branch_b: usize, check_u: &mut dyn FnMut(Value) -> bool| -> bool {
+        if !st.wide.contains(&branch_b)
+            && matches!(st.exits[branch_b], crate::structure::LaneExit::Branch { .. })
+        {
+            return true;
+        }
+        let Some(last) = p.blocks[branch_b].insts.last() else {
+            return false;
+        };
+        match last.name() {
+            "s_cbranch_execz" | "s_cbranch_execnz" | "s_cbranch_vccz" | "s_cbranch_vccnz" => true,
+            "s_cbranch_scc0" | "s_cbranch_scc1" => {
+                last.read(Reg::Scc).is_some_and(|v| !check_u(v))
+            }
+            _ => false,
+        }
+    };
+
+    // 3) Choose `host_b` (either `alloc_b` itself, or 1-2 wave/lane-guard hops above it).
+    let host_b = if block_is_tg_uniform(alloc_b, &mut is_uniform) && dominates_all_exports(alloc_b) {
+        alloc_b
+    } else {
+        // Side-branch pattern: `host_b` branches on a wave/lane guard to
+        // `alloc_b` (or `mid -> alloc_b`) and `join`, with `alloc_b` jumping to `join`.
+        let crate::ir::Exit::Jump(join) = p.blocks[alloc_b].exit else {
+            return None;
+        };
+        if p.blocks[alloc_b]
+            .insts
+            .iter()
+            .any(|inst| matches!(inst.fields, Fields::Exp { .. }) || is_uav_write(inst))
+        {
+            return None;
+        }
+        let p1 = idom[alloc_b];
+        if p1 == alloc_b || p1 == usize::MAX {
+            return None;
+        }
+        let is_side_branch = |br: usize, arm: usize, target_join: usize| -> bool {
+            matches!(
+                p.blocks[br].exit,
+                crate::ir::Exit::Branch { taken, not_taken }
+                    if (taken == arm && not_taken == target_join)
+                        || (taken == target_join && not_taken == arm)
+            )
+        };
+        if is_side_branch(p1, alloc_b, join)
+            && is_wave_or_lane_guard(p1, &mut is_uniform)
+            && block_is_tg_uniform(p1, &mut is_uniform)
+            && dominates_all_exports(p1)
+        {
+            p1
+        } else if is_side_branch(p1, alloc_b, join) && is_wave_or_lane_guard(p1, &mut is_uniform) {
+            let p2 = idom[p1];
+            if p2 != p1
+                && p2 != usize::MAX
+                && !p.blocks[p1]
+                    .insts
+                    .iter()
+                    .any(|inst| matches!(inst.fields, Fields::Exp { .. }) || is_uav_write(inst))
+                && is_side_branch(p2, p1, join)
+                && is_wave_or_lane_guard(p2, &mut is_uniform)
+                && block_is_tg_uniform(p2, &mut is_uniform)
+                && dominates_all_exports(p2)
+            {
+                p2
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    };
+
+    // 4) Insertion point inside `host_b` must precede any `Fields::Exp` in `host_b`.
+    let first_exp_in_host = p.blocks[host_b]
+        .insts
+        .iter()
+        .position(|inst| matches!(inst.fields, Fields::Exp { .. }));
+    let insert_before = if host_b == alloc_b {
+        if first_exp_in_host.is_some_and(|e| e <= alloc_i) {
+            return None;
+        }
+        alloc_i
+    } else {
+        first_exp_in_host.unwrap_or(p.blocks[host_b].insts.len())
+    };
+
+    // 5) Collect any pure scalar `Fields::Sop` instructions from `alloc_b` (or `mid`)
+    //    needed to rematerialize `m0_val` at `(host_b, insert_before)`.
+    let available_at_host = |v: Value| -> bool {
+        if input_regs.contains_key(&v) || param_vals.contains(&v) {
+            return true;
+        }
+        if let Some(&(pb, _)) = def_phi.get(&v) {
+            return block_dominates(&idom, pb, host_b);
+        }
+        if let Some(&(db, di)) = def_inst.get(&v) {
+            return (db == host_b && di < insert_before)
+                || (db != host_b && block_dominates(&idom, db, host_b));
+        }
+        false
+    };
+
+    let mut remat = Vec::new();
+    if !available_at_host(m0_val) {
+        let mut seen = HashSet::new();
+        let mut stack = Vec::new();
+        fn collect_remat(
+            v: Value,
+            p: &Program,
+            host_b: usize,
+            alloc_b: usize,
+            mid_b: Option<usize>,
+            def_inst: &HashMap<Value, (usize, usize)>,
+            available: &dyn Fn(Value) -> bool,
+            seen: &mut HashSet<Value>,
+            out: &mut Vec<(usize, usize)>,
+            depth: usize,
+        ) -> bool {
+            if available(v) {
+                return true;
+            }
+            if depth > 16 || out.len() > 16 || !seen.insert(v) {
+                return false;
+            }
+            let Some(&(db, di)) = def_inst.get(&v) else {
+                return false;
+            };
+            if db != alloc_b && Some(db) != mid_b {
+                return false;
+            }
+            if db == host_b {
+                return false;
+            }
+            let inst = &p.blocks[db].insts[di];
+            if !matches!(inst.fields, Fields::Sop { .. }) {
+                return false;
+            }
+            if inst.reads.iter().any(|&(r, _)| {
+                matches!(r, Reg::V(_))
+                    || matches!(
+                        r,
+                        Reg::S(c) if c == EXEC || c == EXEC + 1 || c == crate::ir::VCC || c == crate::ir::VCC + 1
+                    )
+            }) {
+                return false;
+            }
+            for &(_, rv) in &inst.reads {
+                if !collect_remat(
+                    rv, p, host_b, alloc_b, mid_b, def_inst, available, seen, out, depth + 1,
+                ) {
+                    return false;
+                }
+            }
+            out.push((db, di));
+            true
+        }
+        let mid_b = if idom[alloc_b] != host_b && idom[alloc_b] != alloc_b {
+            Some(idom[alloc_b])
+        } else {
+            None
+        };
+        if !collect_remat(
+            m0_val,
+            p,
+            host_b,
+            alloc_b,
+            mid_b,
+            &def_inst,
+            &available_at_host,
+            &mut seen,
+            &mut stack,
+            0,
+        ) {
+            return None;
+        }
+        remat = stack;
+    }
+
+    Some(MeshDynPlan {
+        host_b,
+        insert_before,
+        m0_val,
+        remat,
+    })
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -474,6 +929,15 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// Mesh: verified plan to emit dynamic `SetMeshOutputCounts` from
+    /// `GS_ALLOC_REQ` (`VICTORY_MESH_DYN_COUNTS=1`), or `None` for static maxima.
+    mesh_dyn: Option<MeshDynPlan>,
+    /// Mesh: runtime `(num_vertices, num_primitives)` emitted by
+    /// `emit_mesh_dyn_counts`, used to bound vertex/primitive exports and cull
+    /// out-of-range vertex indices.
+    mesh_counts: Option<(V, V)>,
+    /// Mesh: whether `emit_mesh_dyn_counts` has already run for the current plan.
+    mesh_counts_emitted: bool,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
     /// branch lies between the entry and the block, or the program has a
     /// loop a lane can be cut out of): the barrier there keeps its fences
@@ -1531,6 +1995,7 @@ impl<'a> Lower<'a> {
             HashSet::new()
         };
         let mut no_barrier = HashSet::new();
+        let mut mesh_dyn = None;
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             // The group in whole console waves: a wave64 program sets all
@@ -1580,6 +2045,7 @@ impl<'a> Lower<'a> {
                     no_barrier.insert(b);
                 }
             }
+            mesh_dyn = plan_mesh_dyn_counts(p, x.st, x.io, x.res);
         }
         Lower {
             s,
@@ -1689,6 +2155,9 @@ impl<'a> Lower<'a> {
             pair_safe: true,
             flat: None,
             no_barrier,
+            mesh_dyn,
+            mesh_counts: None,
+            mesh_counts_emitted: false,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -2502,6 +2971,14 @@ impl<'a> Lower<'a> {
             self.mode16 = round_modes.as_ref().map_or(round16::Mode::Default, |modes| modes[b]);
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
+                if !self.mesh_counts_emitted
+                    && self
+                        .mesh_dyn
+                        .as_ref()
+                        .is_some_and(|plan| plan.host_b == b && i >= plan.insert_before)
+                {
+                    self.emit_mesh_dyn_counts();
+                }
                 self.inst(b, i)?;
                 if round_modes.is_some() {
                     self.mode16 = round16::after(&p.blocks[b].insts[i], self.mode16);
@@ -2521,6 +2998,11 @@ impl<'a> Lower<'a> {
                     continue;
                 }
                 i += 1;
+            }
+            if !self.mesh_counts_emitted
+                && self.mesh_dyn.as_ref().is_some_and(|plan| plan.host_b == b)
+            {
+                self.emit_mesh_dyn_counts();
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
@@ -5473,6 +5955,11 @@ impl<'a> Lower<'a> {
             }
             self.s.mesh = Some(mesh);
         }
+        if self.mesh_dyn.is_some() {
+            // Dynamic counts will be emitted at the verified TG-uniform host
+            // block in `Lower::run` via `emit_mesh_dyn_counts`.
+            return Ok(());
+        }
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -5481,13 +5968,24 @@ impl<'a> Lower<'a> {
         );
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        self.emit_culled_prim_init(mesh, threads, p, false);
+        Ok(())
+    }
+
+    /// Initializes every active primitive slot `index < prim_count` to a
+    /// degenerate culled triangle `(0, 0, 0)` so unwritten slots never draw
+    /// uninitialized indices. When `dynamic` is true, every pass guards on
+    /// `index < prim_count`, skipping unused slots and extra passes cleanly.
+    fn emit_culled_prim_init(
+        &mut self,
+        mesh: super::shader::Mesh,
+        threads: u32,
+        prim_count: V,
+        dynamic: bool,
+    ) {
+        let void = self.s.t.void;
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
-        // Every primitive of the declared count starts culled, also those
-        // past the lanes (a count of 256 with 128 lanes): lane n culls
-        // primitives n, n + lanes, ... The host draws all it was promised,
-        // and one never written has whatever indices its memory held: long
-        // triangles over the whole target, each pixel of them shaded.
         let passes = mesh.max_primitives.div_ceil(threads.max(1));
         for pass in 0..passes {
             let index = if pass == 0 {
@@ -5496,8 +5994,8 @@ impl<'a> Lower<'a> {
                 let past = self.s.m.i32(pass * threads);
                 self.s.m.bin(self.cur, Bin::Add, flat, past)
             };
-            let guard = ((pass + 1) * threads > mesh.max_primitives)
-                .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
+            let guard = (dynamic || (pass + 1) * threads > mesh.max_primitives)
+                .then(|| self.s.m.cmp(self.cur, pred::IULT, index, prim_count));
             let at = self.begin_guarded(guard);
             self.s.op(
                 self.cur,
@@ -5509,7 +6007,99 @@ impl<'a> Lower<'a> {
             );
             self.end_guarded(at, &[]);
         }
-        Ok(())
+    }
+
+    /// Evaluates the pure scalar `m0` DAG for [`MeshDynPlan`] at `self.cur`
+    /// without mutating `self.vals` across the rematerialized instructions.
+    fn eval_mesh_m0(&mut self, plan: &MeshDynPlan) -> Option<V> {
+        if plan.remat.is_empty() {
+            return self.i32_of(plan.m0_val).ok();
+        }
+        let mut saved: Vec<(Value, Option<Val>)> = Vec::new();
+        for &(rb, ri) in &plan.remat {
+            let inst = &self.x.p.blocks[rb].insts[ri];
+            for &(_, v) in &inst.writes {
+                saved.push((v, self.vals.get(&v).copied()));
+            }
+            if self.sop(inst).is_err() {
+                for (v, old) in saved.into_iter().rev() {
+                    match old {
+                        Some(x) => {
+                            self.vals.insert(v, x);
+                        }
+                        None => {
+                            self.vals.remove(&v);
+                        }
+                    }
+                }
+                return None;
+            }
+        }
+        let res = self.i32_of(plan.m0_val).ok();
+        for (v, old) in saved.into_iter().rev() {
+            match old {
+                Some(x) => {
+                    self.vals.insert(v, x);
+                }
+                None => {
+                    self.vals.remove(&v);
+                }
+            }
+        }
+        res
+    }
+
+    /// Emits clamped dynamic `SetMeshOutputCounts` from the verified
+    /// `GS_ALLOC_REQ` `m0` value (`verts = m0 & 0x7FF`, `prims = (m0 >> 12) & 0x7FF`),
+    /// falling back cleanly to static maxima if `m0` unexpectedly lowered to
+    /// `Val::Missing`.
+    fn emit_mesh_dyn_counts(&mut self) {
+        self.mesh_counts_emitted = true;
+        let Some(mesh) = self.s.mesh else {
+            return;
+        };
+        let threads = self.s.threads.expect("mesh")[0];
+        let void = self.s.t.void;
+        let m0 = self.mesh_dyn.take().and_then(|plan| self.eval_mesh_m0(&plan));
+        if let Some(m0) = m0 {
+            let c = self.cur;
+            let (dyn_v, dyn_p, const_prims) = if let Some(k) = self.s.m.int_value(m0) {
+                let bits = k as u32;
+                let cv = (bits & 0x7FF).min(mesh.max_vertices);
+                let cp = ((bits >> 12) & 0x7FF).min(mesh.max_primitives);
+                (self.s.m.i32(cv), self.s.m.i32(cp), Some(cp))
+            } else {
+                let mask = self.s.m.i32(0x7FF);
+                let k12 = self.s.m.i32(12);
+                let raw_v = self.s.m.bin(c, Bin::And, m0, mask);
+                let shifted = self.s.m.bin(c, Bin::LShr, m0, k12);
+                let raw_p = self.s.m.bin(c, Bin::And, shifted, mask);
+                let max_v = self.s.m.i32(mesh.max_vertices);
+                let max_p = self.s.m.i32(mesh.max_primitives);
+                let v_ok = self.s.m.cmp(c, pred::IULT, raw_v, max_v);
+                let dyn_v = self.s.m.select(c, v_ok, raw_v, max_v);
+                let p_ok = self.s.m.cmp(c, pred::IULT, raw_p, max_p);
+                let dyn_p = self.s.m.select(c, p_ok, raw_p, max_p);
+                (dyn_v, dyn_p, None)
+            };
+            self.s
+                .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[dyn_v, dyn_p]);
+            let init_mesh = super::shader::Mesh {
+                max_primitives: const_prims.unwrap_or(mesh.max_primitives),
+                ..mesh
+            };
+            self.emit_culled_prim_init(init_mesh, threads, dyn_p, const_prims.is_none());
+            self.mesh_counts = Some((dyn_v, dyn_p));
+        } else {
+            let c = self.cur;
+            let (v, p) = (
+                self.s.m.i32(mesh.max_vertices),
+                self.s.m.i32(mesh.max_primitives),
+            );
+            self.s
+                .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+            self.emit_culled_prim_init(mesh, threads, p, false);
+        }
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -13650,25 +14240,34 @@ impl<'a> Lower<'a> {
         // A mesh lane writes its own vertex or primitive, where it exports.
         let at = if mesh {
             let flat = self.mesh_thread();
-            let limit = if let Some(m) = self.s.mesh {
-                if primitive {
-                    m.max_primitives
-                } else {
-                    m.max_vertices
-                }
-            } else {
-                0
-            };
-            let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            let mesh_guard = if limit > 0 && threads > limit {
-                let lim = self.s.m.i32(limit);
+            let mesh_guard = if let Some((dyn_v, dyn_p)) = self.mesh_counts {
+                let lim = if primitive { dyn_p } else { dyn_v };
                 let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
                 match guard {
                     Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
                     None => Some(in_bounds),
                 }
             } else {
-                guard
+                let limit = if let Some(m) = self.s.mesh {
+                    if primitive {
+                        m.max_primitives
+                    } else {
+                        m.max_vertices
+                    }
+                } else {
+                    0
+                };
+                let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
+                if limit > 0 && threads > limit {
+                    let lim = self.s.m.i32(limit);
+                    let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
+                    match guard {
+                        Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                        None => Some(in_bounds),
+                    }
+                } else {
+                    guard
+                }
             };
             self.begin_guarded(mesh_guard)
         } else {
@@ -13748,7 +14347,13 @@ impl<'a> Lower<'a> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
         let flat = self.mesh_thread();
-        let guard = if let Some(mesh) = self.s.mesh {
+        let guard = if let Some((_, dyn_p)) = self.mesh_counts {
+            let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, dyn_p);
+            match guard {
+                Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                None => Some(in_bounds),
+            }
+        } else if let Some(mesh) = self.s.mesh {
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
             if threads > mesh.max_primitives {
                 let p = self.s.m.i32(mesh.max_primitives);
@@ -13767,10 +14372,19 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let z = self.s.m.i32(0);
         let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
-        // A primitive that names a vertex past the declared count, or one
-        // no lane writes (lane n writes vertex n alone), is culled too: the
-        // host would read a vertex nothing set, at any position.
-        let written = self.s.mesh.map(|m| {
+        // A primitive that names a vertex past the declared or dynamic count,
+        // or one no lane writes (lane n writes vertex n alone), is culled too:
+        // the host would read a vertex nothing set, at any position.
+        let written_dyn = self.mesh_counts.map(|(dyn_v, _)| {
+            if let Some(threads) = self.s.threads.map(|t| t[0]) {
+                let tk = self.s.m.i32(threads);
+                let ok = self.s.m.cmp(c, pred::IULT, dyn_v, tk);
+                self.s.m.select(c, ok, dyn_v, tk)
+            } else {
+                dyn_v
+            }
+        });
+        let written_static = self.s.mesh.map(|m| {
             m.max_vertices
                 .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
         });
@@ -13779,7 +14393,10 @@ impl<'a> Lower<'a> {
             let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
-            if let Some(n) = written {
+            if let Some(n) = written_dyn {
+                let past = self.s.m.cmp(c, pred::IUGE, i, n);
+                culled = self.s.m.bin(c, Bin::Or, culled, past);
+            } else if let Some(n) = written_static {
                 let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);

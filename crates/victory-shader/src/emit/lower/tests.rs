@@ -1392,3 +1392,163 @@ fn s_barrier_narrows_uav_fence_only_when_no_uav_write_can_precede() {
     ];
     assert_eq!(make_cs(&loop_store), vec![11], "loop backedge from UAV store must keep 1|2|8");
 }
+
+#[test]
+fn mesh_dyn_counts_emits_clamped_dynamic_counts_and_respects_toggle() {
+    use super::super::container::SigElement;
+    use super::TEST_MESH_DYN_COUNTS;
+    use crate::native::MeshIo;
+
+    thread_local! {
+        static COUNTS: std::cell::RefCell<Vec<(Option<i64>, Option<i64>)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    let run_ms = |words: &[u32], dyn_on: bool| -> Vec<(Option<i64>, Option<i64>)> {
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 10,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![],
+            io: StageIo::Ms(MeshIo {
+                outputs: vec![],
+                clip_cntl: 0,
+                threads: 64,
+                max_vertices: 64,
+                max_primitives: 64,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let pos = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        };
+        let p = ir::build(&native.code, false, 10).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![pos],
+            prims: vec![],
+            mesh_stride: 1,
+        };
+        COUNTS.with(|v| v.borrow_mut().clear());
+        INSPECT_OFFSETS.set(Some(|m| {
+            let calls: Vec<(Option<i64>, Option<i64>)> = m
+                .call_args("dx.op.setMeshOutputCounts")
+                .map(|args| (m.int_value(args[1]), m.int_value(args[2])))
+                .collect();
+            COUNTS.with(|v| *v.borrow_mut() = calls);
+        }));
+        let was = TEST_MESH_DYN_COUNTS.replace(Some(dyn_on));
+        let res_lower = lower(&parts);
+        TEST_MESH_DYN_COUNTS.set(was);
+        res_lower.expect("lower mesh shader");
+        assert!(INSPECT_OFFSETS.get().is_none());
+        COUNTS.with(|v| v.borrow().clone())
+    };
+
+    // 1) Direct dominating GS_ALLOC_REQ with constant m0 = 3 verts | (1 prim << 12) = 0x1003.
+    let direct_const: [u32; 14] = [
+        0xBEFC_03FF, // s_mov_b32 m0, 0x00001003
+        0x0000_1003,
+        0xBF90_0009, // s_sendmsg GS_ALLOC_REQ
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0x7E0C_02F0, // v_mov_b32 v6, 0.5
+        0x7E0E_02F2, // v_mov_b32 v7, 1.0
+        0x7E12_0280, // v_mov_b32 v9, 0
+        0xF800_0941, // exp prim v9, off, off, off done
+        0x0000_0009,
+        0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
+        0x0706_0504,
+        S_ENDPGM,
+        0xBF80_0000,
+    ];
+    // With dynamic counts ON: constant folds to (3, 1)!
+    assert_eq!(
+        run_ms(&direct_const[..13], true),
+        vec![(Some(3), Some(1))],
+        "direct constant GS_ALLOC_REQ must emit (3, 1)"
+    );
+    // With VICTORY_MESH_DYN_COUNTS=0: reverts cleanly to static maxima (64, 64)!
+    assert_eq!(
+        run_ms(&direct_const[..13], false),
+        vec![(Some(64), Some(64))],
+        "toggle=0 must revert to static max counts"
+    );
+
+    // 2) Wave-0 side-branch (`if (wave == 0) { s_mov_b32 m0, s8; s_sendmsg(GS_ALLOC_REQ); } -> join`).
+    //    `s3` is MergedWaveInfo (per-wave, non-uniform), `s8` is uniform root constant (user_data 0 + 8).
+    let wave0_branch: [u32; 16] = [
+        0xBF06_8003, // s_cmp_eq_i32 s3, 0 (wave == 0)
+        0xBF84_0002, // s_cbranch_scc0 +2 -> skip 2 dwords (to join)
+        0xBEFC_0308, // s_mov_b32 m0, s8 (uniform root constant!)
+        0xBF90_0009, // s_sendmsg GS_ALLOC_REQ
+        // join:
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0x7E0C_02F0, // v_mov_b32 v6, 0.5
+        0x7E0E_02F2, // v_mov_b32 v7, 1.0
+        0x7E12_0280, // v_mov_b32 v9, 0
+        0xF800_0941, // exp prim v9, off, off, off done
+        0x0000_0009,
+        0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
+        0x0706_0504,
+        S_ENDPGM,
+        0xBF80_0000,
+        0xBF80_0000,
+    ];
+    let dyn_calls = run_ms(&wave0_branch[..14], true);
+    assert_eq!(
+        dyn_calls,
+        vec![(None, None)],
+        "wave-0 side-branch with uniform root-constant m0 must emit dynamic (non-const) counts"
+    );
+
+    // 3) Negative control: non-uniform m0 (derived from s3 = MergedWaveInfo) -> falls back to static (64, 64)!
+    let non_uniform_m0: [u32; 13] = [
+        0xBEFC_0303, // s_mov_b32 m0, s3 (per-wave MergedWaveInfo -> NOT TG-uniform!)
+        0xBF90_0009, // s_sendmsg GS_ALLOC_REQ
+        0x7E08_0280,
+        0x7E0A_0280,
+        0x7E0C_02F0,
+        0x7E0E_02F2,
+        0x7E12_0280,
+        0xF800_0941,
+        0x0000_0009,
+        0xF800_08CF,
+        0x0706_0504,
+        S_ENDPGM,
+        0xBF80_0000,
+    ];
+    assert_eq!(
+        run_ms(&non_uniform_m0[..12], true),
+        vec![(Some(64), Some(64))],
+        "non-uniform m0 must fall back to static max counts"
+    );
+}

@@ -332,6 +332,61 @@ pub(super) fn block_dominates(idom: &[usize], dom: usize, block: usize) -> bool 
     false
 }
 
+/// Returns `true` if `i` can write or atomically modify a UAV / global memory.
+pub(super) fn is_uav_write(i: &Inst) -> bool {
+    match i.fields {
+        Fields::Image { .. } | Fields::Buffer { .. } | Fields::Smem { .. } => {
+            i.name().contains("store") || i.name().contains("atomic")
+        }
+        Fields::Flat { .. } => {
+            i.name().starts_with("global_") && !i.name().starts_with("global_load_")
+        }
+        _ => false,
+    }
+}
+
+/// Forward CFG dataflow: for each IR block `b`, returns `true` iff a UAV store
+/// or atomic can execute on some path from block `0` before entering `b`
+/// (including via loop backedges). Conservatively returns all-`true` if the
+/// program contains an `Exit::Indirect` and any UAV write.
+pub(super) fn uav_written_before(p: &Program) -> Vec<bool> {
+    let n = p.blocks.len();
+    let block_writes: Vec<bool> = p
+        .blocks
+        .iter()
+        .map(|b| b.insts.iter().any(is_uav_write))
+        .collect();
+    if p.blocks.iter().any(|b| matches!(b.exit, crate::ir::Exit::Indirect)) {
+        let any = block_writes.iter().any(|&w| w);
+        return vec![any; n];
+    }
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut uav_in = vec![false; n];
+    let mut uav_out = vec![false; n];
+    for &b in &order {
+        uav_out[b] = block_writes[b];
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &order {
+            if !uav_out[b] {
+                continue;
+            }
+            for succ in p.blocks[b].exit.successors() {
+                if succ < n && !uav_in[succ] {
+                    uav_in[succ] = true;
+                    if !uav_out[succ] {
+                        uav_out[succ] = true;
+                    }
+                    changed = true;
+                }
+            }
+        }
+    }
+    uav_in
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -407,8 +462,9 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
-    /// The program writes UAVs: barriers fence them too.
-    writes_uavs: bool,
+    /// Per IR block: whether a UAV write/atomic can execute on some path before
+    /// entering the block (used to narrow LDS-only `s_barrier` fences).
+    uav_in: Vec<bool>,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -1249,15 +1305,7 @@ impl<'a> Lower<'a> {
             s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let writes_uavs = insts().any(|i| match i.fields {
-            Fields::Image { .. } | Fields::Buffer { .. } => {
-                i.name().contains("store") || i.name().contains("atomic")
-            }
-            Fields::Flat { .. } => {
-                i.name().starts_with("global_") && !i.name().starts_with("global_load_")
-            }
-            _ => false,
-        });
+        let uav_in = uav_written_before(p);
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -1602,7 +1650,7 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
-            writes_uavs,
+            uav_in,
             src0: None,
             console_lanes,
             split_lds,
@@ -4566,6 +4614,7 @@ impl<'a> Lower<'a> {
     /// whether the other half was not met because it had left the program: what it wrote
     /// for this meeting is old ([`Self::zero_if_absent`]).
     fn meet(&mut self) -> Option<V> {
+        self.lds_run = None;
         if self.pairs.is_none() {
             let c = self.cur;
             self.group_sync(c);
@@ -6211,21 +6260,69 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
-            let mut stores = Vec::new();
+            let mut elem_vals = Vec::with_capacity(elements.len());
             for (e, (off, w)) in elements.into_iter().enumerate() {
                 let vals = self.vgprs(inst, data.get(e).ok_or("an LDS write")?, w as u8)?;
-                for (k, x) in vals.into_iter().enumerate() {
-                    stores.push((off + 4 * k as u32, x));
+                elem_vals.push((off, vals));
+            }
+            if limit == 0 {
+                let at = self.begin_guarded(guard);
+                for (off, vals) in elem_vals {
+                    for (k, x) in vals.into_iter().enumerate() {
+                        let (p, _) = dword(self, off + 4 * k as u32);
+                        self.s.m.store(self.cur, p, x);
+                    }
                 }
+                self.end_guarded(at, &[]);
+                return Ok(());
             }
-            let at = self.begin_guarded(guard);
-            for (off, x) in stores {
-                let (p, inside) = dword(self, off);
-                let here = self.begin_guarded(inside);
-                self.s.m.store(self.cur, p, x);
-                self.end_guarded(here, &[]);
+            let emit_elem = |l: &mut Self, off: u32, vals: Vec<V>, extra_guard: Option<V>| {
+                let w = vals.len() as u32;
+                if w > 0 && limit >= w {
+                    // Coalesce multi-dword contiguous LDS writes (b64/b96/b128) into a
+                    // single range check and single CFG diamond instead of one per dword.
+                    let c = l.cur;
+                    let o = l.s.m.i32(off);
+                    let at_byte = l.s.m.bin(c, Bin::Add, a, o);
+                    let two = l.s.m.i32(2);
+                    let index0 = l.s.m.bin(c, Bin::LShr, at_byte, two);
+                    let end = l.s.m.i32(limit - (w - 1));
+                    let inside = l.s.m.cmp(c, pred::IULT, index0, end);
+                    let cond = both(l, extra_guard, Some(inside));
+                    let here = l.begin_guarded(cond);
+                    let lds = l.s.lds();
+                    for (k, x) in vals.into_iter().enumerate() {
+                        let idx = if k == 0 {
+                            index0
+                        } else {
+                            let dk = l.s.m.i32(k as u32);
+                            l.s.m.bin(l.cur, Bin::Add, index0, dk)
+                        };
+                        let p = l.s.m.element(l.cur, lds, idx);
+                        l.s.m.store(l.cur, p, x);
+                    }
+                    l.end_guarded(here, &[]);
+                } else {
+                    let outer = l.begin_guarded(extra_guard);
+                    for (k, x) in vals.into_iter().enumerate() {
+                        let (p, inside) = dword(l, off + 4 * k as u32);
+                        let here = l.begin_guarded(inside);
+                        l.s.m.store(l.cur, p, x);
+                        l.end_guarded(here, &[]);
+                    }
+                    l.end_guarded(outer, &[]);
+                }
+            };
+            if elem_vals.len() == 1 {
+                let (off, vals) = elem_vals.pop().expect("len == 1");
+                emit_elem(self, off, vals, guard);
+            } else {
+                let at = self.begin_guarded(guard);
+                for (off, vals) in elem_vals {
+                    emit_elem(self, off, vals, None);
+                }
+                self.end_guarded(at, &[]);
             }
-            self.end_guarded(at, &[]);
             return Ok(());
         }
         // Atomics: the old value returns with `_rtn`.
@@ -6418,9 +6515,16 @@ impl<'a> Lower<'a> {
         if self.split_lds
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
-            && !self.lds_unordered.contains(&(b, i))
         {
-            if self.lds_looped.contains(&(b, i)) {
+            let write = !name.starts_with("ds_read");
+            if self.lds_unordered.contains(&(b, i)) {
+                if write {
+                    self.lds_run = None;
+                }
+            } else if self.lds_looped.contains(&(b, i)) {
+                if write {
+                    self.lds_run = None;
+                }
                 // (in a loop the host waves take each on its own: a fence, no wait)
                 let (fence, void) = (self.s.m.i32(8), self.s.t.void);
                 self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
@@ -6430,7 +6534,6 @@ impl<'a> Lower<'a> {
                     // Consecutive reads in one block already saw those writes at the first read.
                     // A write still meets: the original wave finished the previous access on every
                     // lane before the next one, and two writes may name the same dword.
-                    let write = !name.starts_with("ds_read");
                     let owed = write || self.lds_run != Some(false);
                     if owed {
                         if !self.reached_by_group() && self.both_halves(self.cur_ir) {
@@ -6441,6 +6544,14 @@ impl<'a> Lower<'a> {
                             }
                         }
                         self.cur = self.order_waves(self.cur, self.reached_by_group());
+                    }
+                    self.lds_run = Some(write);
+                } else if self.pairs.is_some() {
+                    // Pair meetings emit a multi-block atomic spin-wait loop that DXIL's
+                    // BARRIERS pass cannot coalesce; reuse the same read-run invariant.
+                    let owed = write || self.lds_run != Some(false);
+                    if owed {
+                        self.meet();
                     }
                     self.lds_run = Some(write);
                 } else {
@@ -6465,10 +6576,13 @@ impl<'a> Lower<'a> {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
+                self.lds_run = None;
                 // Thread-group sync with a shared-memory fence, and a UAV
-                // fence when the program writes UAVs (the waits before an
-                // s_barrier make those writes visible on the console).
-                let mut mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                // fence ONLY when a UAV write/atomic can precede this barrier
+                // on some path from entry (including via loop backedges).
+                let uav_before = self.uav_in.get(b).copied().unwrap_or(false)
+                    || self.x.p.blocks[b].insts[..i].iter().any(is_uav_write);
+                let mut mode = if uav_before { 1 | 2 | 8 } else { 1 | 8 };
                 // Without the wait for the group (bit 0) where not every
                 // lane arrives, or where the switch says so.
                 let waits = match super::group_sync() {
@@ -6480,7 +6594,7 @@ impl<'a> Lower<'a> {
                     mode &= !1;
                 }
                 if waits && self.half_meet && !self.reached_by_group() {
-                    if self.writes_uavs {
+                    if uav_before {
                         self.memory_fence();
                     }
                     self.cur = self.order_waves(self.cur, false);

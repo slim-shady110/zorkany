@@ -629,6 +629,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     }
     card_writes(list, placed, to, None);
     crate::list::ensure_state(list, placed, COPY_DEST);
+    crate::list::flush_transition_batch(list);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -1064,6 +1065,7 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
     list.keep(&buffer);
     crate::list::ensure_state(list, source, COPY_SOURCE);
     crate::list::ensure_state(list, view, COPY_DEST);
+    crate::list::flush_transition_batch(list);
     let location = |r: &ID3D12Resource, kind: D3D12_TEXTURE_COPY_TYPE, any: D3D12_TEXTURE_COPY_LOCATION_0| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(r) },
@@ -1631,6 +1633,7 @@ fn record_upload(
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
     if !staging.uploaded.load(Relaxed) && crate::pool::is_pooled(texture) {
+        crate::list::flush_transition_batch(list);
         let aliasing = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -1646,6 +1649,7 @@ fn record_upload(
         unsafe { crate::barstat::rb(&list.list, &[aliasing]) };
     }
     crate::list::ensure_state(list, resource, COPY_DEST);
+    crate::list::flush_transition_batch(list);
     let guarded = guard_upload(list, resource);
     // The staging/plane upload buffer lives until the list is reset.
     for (i, footprint) in staging.footprints.iter().enumerate() {
@@ -2078,6 +2082,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
             };
+            crate::list::flush_transition_batch(list);
             // SAFETY: an open list; both locations name live resources.
             unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }

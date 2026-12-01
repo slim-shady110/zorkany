@@ -2501,8 +2501,11 @@ impl State {
             },
             (None, None) => return false,
         };
-        crate::list::ensure_state(list, lit as This, RENDER_TARGET);
-        crate::list::ensure_state(list, colour as This, PIXEL_SHADER_RESOURCE);
+        {
+            let _batch = crate::list::transition_batch(list);
+            crate::list::ensure_state(list, lit as This, RENDER_TARGET);
+            crate::list::ensure_state(list, colour as This, PIXEL_SHADER_RESOURCE);
+        }
         crate::mirror::light(list, lit as This, colour as This, rect)
     }
 
@@ -2550,6 +2553,7 @@ impl State {
                 }
             }
         }
+        let _batch = crate::list::transition_batch(list);
         if !self.bind(list, p, false) {
             return false;
         }
@@ -2636,6 +2640,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let _batch = crate::list::transition_batch(list);
         #[cfg(feature = "diagnostics")]
         let _face = crate::facewatch::binding(p);
         #[cfg(feature = "diagnostics")]

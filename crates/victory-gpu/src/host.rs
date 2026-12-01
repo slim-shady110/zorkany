@@ -10744,6 +10744,7 @@ impl HostList {
                 .unwrap_or_else(|e| e.into_inner())
                 .record_touch(copy.serial, &copy, fp, wanted)
         {
+            crate::list::flush_transition_batch(self);
             let barrier = crate::alias_rt::aliasing_barrier(texture);
             // SAFETY: open command list and live aliased reserved texture.
             unsafe { self.list.ResourceBarrier(&[barrier]) };
@@ -10771,6 +10772,11 @@ impl HostList {
         };
         drop(states);
         if let Some(before) = before {
+            // SAFETY: `copy` is kept alive in `self.states` for the duration of the command list.
+            let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
+            if crate::list::push_transition_batch(self, texture, before, wanted) {
+                return;
+            }
             let barrier = transition(
                 &copy.texture,
                 D3D12_RESOURCE_STATES(before as i32),
@@ -10878,8 +10884,12 @@ impl HostList {
         const DEPTH_WRITE: u32 = 0x10;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let Some(plane) = &twin.plane else { return };
-        self.settle(depth, DEPTH_WRITE);
-        self.settle(plane, PIXEL_SHADER_RESOURCE);
+        {
+            let _batch = crate::list::transition_batch(self);
+            self.settle(depth, DEPTH_WRITE);
+            self.settle(plane, PIXEL_SHADER_RESOURCE);
+            crate::list::flush_transition_batch(self);
+        }
         record_plane_pass(&self.list, &depth.texture, &plane.texture, &twin.plane_views);
         self.settle(plane, UNORDERED_ACCESS);
     }
@@ -10901,8 +10911,12 @@ impl HostList {
         } else {
             (&twin.colour, depth)
         };
-        self.settle(from, COPY_SOURCE);
-        self.settle(to, COPY_DEST);
+        {
+            let _batch = crate::list::transition_batch(self);
+            self.settle(from, COPY_SOURCE);
+            self.settle(to, COPY_DEST);
+            crate::list::flush_transition_batch(self);
+        }
         record_twin_copy(&self.list, &depth.texture, twin, colour);
         self.settle(&twin.colour, UNORDERED_ACCESS);
     }

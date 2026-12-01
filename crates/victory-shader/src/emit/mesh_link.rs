@@ -9,9 +9,9 @@ use super::{
 use crate::dxbc::u32_at;
 use crate::{Container, FourCC, ShaderError};
 
-/// Enable linking for oversized mesh shaders.
+/// Enable linking for oversized mesh shaders (on by default; `VICTORY_MESH_LINK=0` disables).
 pub fn mesh_link_enabled() -> bool {
-    std::env::var_os("VICTORY_MESH_LINK").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_MESH_LINK").is_none_or(|v| v != "0")
 }
 
 /// Whether a translated mesh template needs its pixel signature before PSO creation.

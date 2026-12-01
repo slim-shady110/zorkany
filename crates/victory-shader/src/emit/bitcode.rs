@@ -234,6 +234,56 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    /// Largest power-of-two byte alignment in `{1, 2, 4, 8, 16}` provably
+    /// dividing `v` (conservatively `1` when unknown). Used by `raw_dwords` to
+    /// pass `align=16` / `align=8` to `dx.op.rawBufferLoad` only when provable.
+    pub(crate) fn proved_align(&self, v: V) -> u32 {
+        self.proved_align_at(v, 4)
+    }
+
+    fn proved_align_at(&self, v: V, depth: u8) -> u32 {
+        fn const_align(k: u32) -> u32 {
+            if k == 0 {
+                16
+            } else {
+                (1u32 << k.trailing_zeros().min(4)).min(16)
+            }
+        }
+        if let Some(k) = self.int_value(v) {
+            return const_align(k as u32);
+        }
+        if depth == 0 {
+            return 1;
+        }
+        let V::Inst(id) = v else {
+            return 1;
+        };
+        match &self.insts[id as usize].op {
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, a, b) => {
+                self.proved_align_at(*a, depth - 1).min(self.proved_align_at(*b, depth - 1))
+            }
+            Op::Bin(Bin::Shl, a, b) => {
+                if let Some(sh) = self.int_value(*b)
+                    && (0..32).contains(&sh)
+                {
+                    let base = self.proved_align_at(*a, depth - 1);
+                    (base << (sh as u32).min(4)).min(16)
+                } else {
+                    1
+                }
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                let aa = self.proved_align_at(*a, depth - 1);
+                let ab = self.proved_align_at(*b, depth - 1);
+                aa.saturating_mul(ab).min(16)
+            }
+            Op::Bin(Bin::And, a, b) => {
+                self.proved_align_at(*a, depth - 1).max(self.proved_align_at(*b, depth - 1)).min(16)
+            }
+            _ => 1,
+        }
+    }
+
     /// Remap mesh signature IDs after linking and erase stores to unconsumed outputs.
     pub(super) fn link_signature_ops(
         &mut self,
@@ -1632,6 +1682,41 @@ mod tests {
         assert!(successors(Some(Term::Ret)).is_empty());
         assert_eq!(&*successors(Some(Term::Br(7))), &[7]);
         assert_eq!(&*successors(Some(Term::CondBr(V::Const(0), 3, 5))), &[3, 5]);
+    }
+
+    #[test]
+    fn proved_align_infers_16_and_8_only_when_provable() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let b = m.new_block();
+        let f_ty = m.func_ty(i32t, vec![]);
+        let f = m.function("ext.val", f_ty, None, false);
+        let unknown = m.call(b, f, vec![]);
+        // Constants
+        for (val, want) in [(0, 16), (32, 16), (24, 8), (12, 4), (6, 2), (5, 1)] {
+            let k = m.i32(val);
+            assert_eq!(m.proved_align(k), want, "const {val}");
+        }
+        // Unknown stays 1
+        assert_eq!(m.proved_align(unknown), 1);
+        // (unknown << 4) + 32 -> 16
+        let c4 = m.i32(4);
+        let c32 = m.i32(32);
+        let c12 = m.i32(12);
+        let c_mask16 = m.i32(!15u32);
+        let sh4 = m.bin(b, Bin::Shl, unknown, c4);
+        let aligned16 = m.bin(b, Bin::Add, sh4, c32);
+        assert_eq!(m.proved_align(aligned16), 16);
+        // Adding 12 degrades alignment from 16 -> 4
+        let aligned4 = m.bin(b, Bin::Add, sh4, c12);
+        assert_eq!(m.proved_align(aligned4), 4);
+        // Masking off bottom 4 bits proves 16
+        let masked = m.bin(b, Bin::And, unknown, c_mask16);
+        assert_eq!(m.proved_align(masked), 16);
+        // Multiplying by 16 proves 16
+        let c16 = m.i32(16);
+        let mul16 = m.bin(b, Bin::Mul, unknown, c16);
+        assert_eq!(m.proved_align(mul16), 16);
     }
 
     /// The written bytes are pinned to what the writer produced before the

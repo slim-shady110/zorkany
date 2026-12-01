@@ -13076,6 +13076,19 @@ impl Batch {
         SPLIT[10].fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Brings `[from, to)` of a copy up to date without per-span `Instant::now()`
+    /// or `PREPARING[0]` / `cores::log::note` atomic contention (the enclosing
+    /// batch times wall-clock duration and accumulates copied bytes once per chunk).
+    #[inline]
+    fn update_batch(ahead: &[(usize, usize)], shadow: &crate::shadow::Shadow, from: usize, to: usize) -> usize {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        let copied = shadow.update_with(ahead, from, to - from);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::range(from, to - from, started.elapsed().as_micros() as u64, 0);
+        copied
+    }
+
     /// Brings `[from, to)` of a copy up to date, timed.
     fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
         let started = std::time::Instant::now();
@@ -13209,42 +13222,59 @@ impl Batch {
         }
         let ahead_snap = &self.ahead_snap;
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        // Heavy `due` textures run at grain 1 (first, one per worker) while
-        // buffer `spans` run at grain 8 when large/fused, cutting atomic
-        // work-stealing overhead 8x in a single worker-pool launch.
-        let (span_grain, total_units) = refresh_front_plan(due.len(), spans.len(), fuse_noop);
-        crate::shadow::wide_each_scoped(total_units, 1, &|lo, hi| {
-            let mut noops = 0u64;
-            for unit in lo..hi {
-                // The textures first: they are the longer pieces.
-                let Some(chunk) = unit.checked_sub(due.len()) else {
-                    due[unit].refresh();
-                    continue;
-                };
-                let s_lo = chunk * span_grain;
-                let s_hi = (s_lo + span_grain).min(spans.len());
-                for (shadow, from, to) in &spans[s_lo..s_hi] {
-                    if fuse_noop && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
-                        noops += 1;
+        if due.is_empty() && spans.len() < 4 && !fuse_noop {
+            // Tiny buffer-only flush: run inline without waking worker threads.
+            let mut copied_bytes = 0u64;
+            for (shadow, from, to) in &spans {
+                copied_bytes += Self::update_batch(ahead_snap, shadow, *from, *to) as u64;
+            }
+            if copied_bytes > 0 {
+                PREPARING[1].fetch_add(copied_bytes, Ordering::Relaxed);
+            }
+        } else {
+            // Heavy `due` textures run at grain 1 (first, one per worker) while
+            // buffer `spans` run at grain 8 when large/fused, cutting atomic
+            // work-stealing overhead 8x in a single worker-pool launch.
+            let (span_grain, total_units) = refresh_front_plan(due.len(), spans.len(), fuse_noop);
+            crate::shadow::wide_each_scoped(total_units, 1, &|lo, hi| {
+                let mut noops = 0u64;
+                let mut copied_bytes = 0u64;
+                for unit in lo..hi {
+                    // The textures first: they are the longer pieces.
+                    let Some(chunk) = unit.checked_sub(due.len()) else {
+                        due[unit].refresh();
                         continue;
+                    };
+                    let s_lo = chunk * span_grain;
+                    let s_hi = (s_lo + span_grain).min(spans.len());
+                    for (shadow, from, to) in &spans[s_lo..s_hi] {
+                        if fuse_noop && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
+                            noops += 1;
+                            continue;
+                        }
+                        copied_bytes += Self::update_batch(ahead_snap, shadow, *from, *to) as u64;
                     }
-                    Self::update(shadow, *from, *to);
                 }
-            }
-            if noops > 0 {
-                FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
-            }
-        });
+                if noops > 0 {
+                    FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
+                }
+                if copied_bytes > 0 {
+                    PREPARING[1].fetch_add(copied_bytes, Ordering::Relaxed);
+                }
+            });
+        }
         FRONT[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if ahead {
             crate::watch::ask_ahead_done();
         }
-        // The time counted is the time it took, not the threads' sum.
+        // The time counted is the wall-clock time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
-        let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
-        PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
-        PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
+        if !due.is_empty() {
+            let tex_summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before[1]);
+            PREPARING[2].fetch_sub(tex_summed, Ordering::Relaxed);
+        }
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
+        crate::cores::log::note(crate::cores::log::COPIES, took);
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
@@ -13426,9 +13456,8 @@ impl Batch {
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
-            // The time counted is the time it took, not the threads' sum.
+            // The time counted is the wall-clock time it took, not the threads' sum.
             let started = std::time::Instant::now();
-            let before = PREPARING[0].load(Ordering::Relaxed);
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
                 // A number to a free thread, not a job to each copy.
@@ -13437,34 +13466,52 @@ impl Batch {
                     crate::watch::ahead_snapshot_cached(&mut self.ahead_snap, &mut self.ahead_snap_gen);
                 }
                 let ahead_snap = &self.ahead_snap;
-                crate::shadow::wide_each_scoped(self.refreshes.len(), if check_noop { MANY_CHUNK } else { 1 }, &|lo, hi| {
+                let grain = if check_noop { MANY_CHUNK } else { (self.refreshes.len() / 16).clamp(1, 4) };
+                crate::shadow::wide_each_scoped(self.refreshes.len(), grain, &|lo, hi| {
                     let mut noops = 0u64;
+                    let mut copied_bytes = 0u64;
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
                         if check_noop && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
                             noops += 1;
                             continue;
                         }
-                        Self::update(shadow, *from, *to);
+                        copied_bytes += Self::update_batch(ahead_snap, shadow, *from, *to) as u64;
                     }
                     if noops > 0 {
                         FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
                     }
+                    if copied_bytes > 0 {
+                        PREPARING[1].fetch_add(copied_bytes, Ordering::Relaxed);
+                    }
                 });
                 self.refreshes.clear();
+                let took = started.elapsed().as_micros() as u64;
+                PREPARING[0].fetch_add(took, Ordering::Relaxed);
+                crate::cores::log::note(crate::cores::log::COPIES, took);
             } else {
+                let before = PREPARING[0].load(Ordering::Relaxed);
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes
                     .drain(..)
                     .map(|(shadow, from, to)| Box::new(move || Self::update(&shadow, from, to)) as Box<dyn FnOnce() + Send>)
                     .collect();
                 crate::shadow::wide_run(jobs);
+                let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
+                PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
             }
-            let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
-            PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else {
+            let started = std::time::Instant::now();
+            let mut copied_bytes = 0u64;
+            let ahead_snap = &self.ahead_snap;
             for (shadow, from, to) in self.refreshes.drain(..) {
-                Self::update(&shadow, from, to);
+                copied_bytes += Self::update_batch(ahead_snap, &shadow, from, to) as u64;
             }
+            let took = started.elapsed().as_micros() as u64;
+            PREPARING[0].fetch_add(took, Ordering::Relaxed);
+            if copied_bytes > 0 {
+                PREPARING[1].fetch_add(copied_bytes, Ordering::Relaxed);
+            }
+            crate::cores::log::note(crate::cores::log::COPIES, took);
         }
         if many {
             AMONG[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);

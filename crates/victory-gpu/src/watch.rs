@@ -206,6 +206,9 @@ pub(crate) fn owner_wrote(at: usize, len: usize) {
         let parts = if b - a >= PARTS { WHOLE } else { (((1u32 << (b - a)) - 1) << a) as u16 };
         j.note(page, parts, now);
     }
+    if j.kept {
+        AHEAD_ASKED.store(now, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// A title-memory range whose changed pages another subsystem needs to read.
@@ -263,6 +266,11 @@ pub(crate) fn is_kept() -> bool {
 /// locking `JOURNAL` and cloning `ahead` on repeated flushes within the same
 /// `VICTORY_ASK_FIRST=1` submission (~43 flushes/frame).
 static AHEAD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Lock-free mirror of [`Journal::ahead_asked`], published (`Release`) after
+/// all `WRITTEN_EPOCHS` writes for that asking are visible, and cleared to `0`
+/// when `ahead` is emptied.
+static AHEAD_ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn bump_ahead_gen() {
     AHEAD_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -449,6 +457,59 @@ impl PageEpochs {
                             if w > t {
                                 return false;
                             }
+                        }
+                        page += 1;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Appends every `(page, write_epoch)` in `first..last` with `write_epoch > min_epoch`
+    /// in ascending page order into `out`, skipping clean 64 MiB leaves and 2 MiB chunks.
+    fn collect_written(&self, first: usize, last: usize, min_epoch: u64, out: &mut Vec<(usize, u64)>) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        out.clear();
+        if last > Self::MAX_PAGES {
+            return false;
+        }
+        let mut page = first;
+        while page < last {
+            let l0 = page >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                page = ((l0 + 1) << Self::L0_SHIFT).min(last);
+                continue;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            let l0_end = ((l0 + 1) << Self::L0_SHIFT).min(last);
+            while page < l0_end {
+                let l1 = (page >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
+                let l1_end = (((page >> Self::L1_SHIFT) + 1) << Self::L1_SHIFT).min(l0_end);
+                let leaf_ptr = mid[l1].load(Acquire);
+                if leaf_ptr.is_null() {
+                    page = l1_end;
+                    continue;
+                }
+                // SAFETY: non-null and permanently allocated.
+                let leaf = unsafe { &*leaf_ptr };
+                if leaf.leaf_max.load(Acquire) <= min_epoch {
+                    page = l1_end;
+                    continue;
+                }
+                while page < l1_end {
+                    let chunk = (page & (Self::L2_LEN - 1)) >> Self::CHUNK_SHIFT;
+                    let chunk_end = (((page >> Self::CHUNK_SHIFT) + 1) << Self::CHUNK_SHIFT).min(l1_end);
+                    if leaf.chunk_max[chunk].load(Acquire) <= min_epoch {
+                        page = chunk_end;
+                        continue;
+                    }
+                    while page < chunk_end {
+                        let w = leaf.pages[page & (Self::L2_LEN - 1)].load(Acquire);
+                        if w > min_epoch {
+                            out.push((page, w));
                         }
                         page += 1;
                     }
@@ -909,11 +970,12 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
     j.ahead = merged(asked);
-    bump_ahead_gen();
     let now = j.ahead_asked;
     for (page, parts) in written {
         j.note(page, parts, now);
     }
+    AHEAD_ASKED.store(if j.ahead.is_empty() { 0 } else { now }, std::sync::atomic::Ordering::Release);
+    bump_ahead_gen();
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -1060,6 +1122,7 @@ pub(crate) fn ask_ahead_done() {
     let mut j = journal_mut();
     if !j.kept {
         j.ahead.clear();
+        AHEAD_ASKED.store(0, std::sync::atomic::Ordering::Release);
         bump_ahead_gen();
     }
 }
@@ -1141,6 +1204,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     j.kept = !ahead.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = ahead;
+    AHEAD_ASKED.store(if j.ahead.is_empty() { 0 } else { now }, std::sync::atomic::Ordering::Release);
     bump_ahead_gen();
 }
 
@@ -1320,6 +1384,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     j.kept = !ahead.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = ahead;
+    AHEAD_ASKED.store(if j.ahead.is_empty() { 0 } else { now }, std::sync::atomic::Ordering::Release);
     bump_ahead_gen();
 }
 
@@ -1334,6 +1399,7 @@ pub(crate) fn ask_once_end() {
         j.kept = false;
         KEPT.store(false, std::sync::atomic::Ordering::Release);
         j.ahead.clear();
+        AHEAD_ASKED.store(0, std::sync::atomic::Ordering::Release);
         bump_ahead_gen();
     }
 }
@@ -1362,6 +1428,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
             j.note(other / PAGE, WHOLE, now);
         }
     }
+    AHEAD_ASKED.store(now, std::sync::atomic::Ordering::Release);
 }
 
 /// The blocks of `[at, at + len)` whose pages the title shows at other
@@ -1474,6 +1541,32 @@ pub(crate) fn would_wait(start: usize, end: usize, guarded: bool) -> bool {
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
     writes_with(start, end, guarded, |pages| pages.map(|(&p, &w)| (p, w)).collect())
+}
+
+/// Lock-free equivalent of [`writes`] for ranges already covered by a
+/// pre-snapshotted `ahead` list (`VICTORY_ASK_FIRST=1`): reads `AHEAD_ASKED`
+/// and [`WRITTEN_EPOCHS`] into caller-owned `out` with zero `JOURNAL` lock
+/// contention and zero heap allocation. Returns `None` if `ahead` does not
+/// cover `[start, end)` so callers fall back to [`writes`].
+pub(crate) fn writes_ahead_into(
+    ahead: &[(usize, usize)],
+    start: usize,
+    end: usize,
+    min_epoch: u64,
+    out: &mut Vec<(usize, u64)>,
+) -> Option<u64> {
+    if soft().is_none() {
+        materialize(start, end.saturating_sub(start));
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if !ahead_contains(ahead, first, last) {
+        return None;
+    }
+    let now = AHEAD_ASKED.load(std::sync::atomic::Ordering::Acquire);
+    if now == 0 {
+        return None;
+    }
+    WRITTEN_EPOCHS.collect_written(first, last, min_epoch, out).then_some(now)
 }
 
 /// Asks the same journal as [`writes`] when only the presence of a newer
@@ -7160,5 +7253,16 @@ mod blocks_all_tests {
         assert!(table.all_within(32, 96, &t64, 0));
         t64[70 - 32].store(8, std::sync::atomic::Ordering::Relaxed);
         assert!(!table.all_within(32, 96, &t64, 0));
+
+        // `collect_written` must return exact ascending `(page, epoch)` pairs > `min_epoch`.
+        let mut out = Vec::new();
+        assert!(table.collect_written(0, 1200, 0, &mut out));
+        assert_eq!(out, vec![(10, 5), (70, 9), (1100, 12)]);
+        assert!(table.collect_written(0, 1200, 5, &mut out));
+        assert_eq!(out, vec![(70, 9), (1100, 12)]);
+        assert!(table.collect_written(0, 1200, 12, &mut out));
+        assert!(out.is_empty());
+        assert!(table.collect_written(11, 70, 0, &mut out));
+        assert!(out.is_empty());
     }
 }

@@ -3970,13 +3970,15 @@ const SAMPLED_EVICT_OVER_BUDGET_COOLDOWN_MS: u64 = 500;
 #[cfg(any(windows, test))]
 const SAMPLED_EVICT_OVER_BUDGET_CAP: u64 = 128 << 20;
 /// Small-card pressure safety valve hysteresis watermarks (% of DXGI budget):
-/// open bindless eviction above 96 % (~3,232 MB on 3,367 MB) or when new/indoor
-/// textures are waiting for room; pause completely once local VRAM drops to or
-/// below 90 % (~3,030 MB) with no waiting textures.
+/// open bindless eviction at or above 97 % (~3,266 MB on 3,367 MB) or when
+/// genuinely VRAM-starved slots wait for room; close and pause completely once
+/// local VRAM drops to or below 94 % (~3,165 MB), so healthy 3,133–3,220 MB
+/// gameplay stays in `Evicting: no` instead of quietly wiping 28k+ bindless
+/// slots to NULL (Run 64).
 #[cfg(any(windows, test))]
-const SAMPLED_VALVE_HIGH_PCT: u64 = 96;
+const SAMPLED_VALVE_HIGH_PCT: u64 = 97;
 #[cfg(any(windows, test))]
-const SAMPLED_VALVE_LOW_PCT: u64 = 90;
+const SAMPLED_VALVE_LOW_PCT: u64 = 94;
 
 /// Pure parser for `VICTORY_SAMPLED_EVICT_IDLE_MS` (5_000..=120_000 ms; default 45_000).
 #[cfg(any(windows, test))]
@@ -4088,10 +4090,11 @@ fn sampled_evict_net_used(used: u64, pool_free: u64, load_reserve: u64) -> u64 {
 /// Small-card pressure-only safety valve for bindless `VICTORY_SAMPLED_EVICT=1`.
 /// Returns `(valve_open, bytes_to_evict)`.
 ///
-/// Opens when real DXGI local VRAM `used >= 96 %` of `budget` OR when new/indoor
-/// textures are waiting for room (`waiting_for_room`). Closes and pauses all
-/// bindless eviction once `used <= 90 %` of `budget` and `!waiting_for_room`,
-/// preventing Run 44–46's continuous under-budget texture churn and flicker.
+/// Opens when real DXGI local VRAM `used >= 97 %` of `budget` OR when genuinely
+/// VRAM-starved textures are waiting for room (`waiting_for_room`). Closes and
+/// pauses all bindless eviction once `used <= 94 %` of `budget` and
+/// `!waiting_for_room`, so healthy 3,133–3,220 MB gameplay stays in
+/// `Evicting: no` instead of continuously wiping bindless slots to NULL.
 #[cfg(any(windows, test))]
 fn sampled_evict_valve_plan(
     active: bool,
@@ -4158,15 +4161,33 @@ fn sampled_evict_protected(returned_stamp: u64, now_stamp: u64, protect_ms: u64)
     tenths.saturating_mul(100) < protect_ms
 }
 
+/// Resets the `EVICTING` hysteresis latch on the `load_reserve > 0 -> 0`
+/// transition once world loading finishes so a loading-screen eviction burst
+/// never stays permanently latched into healthy under-budget gameplay.
+#[cfg(any(windows, test))]
+fn sampled_evict_reset_on_load_end(active: bool, prev_loading: bool, now_loading: bool) -> bool {
+    if prev_loading && !now_loading { false } else { active }
+}
+
+/// Whether held texture slots (`any_held_textures()`) indicate true DXGI VRAM
+/// starvation rather than a non-VRAM filled-texture cap (650 MiB) or
+/// `make_small`-handled slots: while raw DXGI VRAM is safely `< 97 %` of
+/// `budget`, held slots must NOT force `EVICTING = true` and wipe cached
+/// bindless slots to NULL (Run 64 stayed `Evicting: yes` 100/0 at 3,133–3,220 MB).
+#[cfg(any(windows, test))]
+fn sampled_evict_held_starved(any_held: bool, budget: u64, raw_used: u64) -> bool {
+    any_held && raw_used >= budget / 100 * SAMPLED_VALVE_HIGH_PCT
+}
+
 /// Extended small-card bindless eviction valve separating hard VRAM / held-slot
 /// pressure from genuinely small textures waiting to grow at the 650 MiB filled
 /// cap:
-/// - Under `< 96 %` DXGI VRAM with `!held_waiting && !small_grow_waiting`:
+/// - Under `< 97 %` DXGI VRAM with `!held_starved && !small_grow_waiting`:
 ///   stays strictly quiet (`(false, 0)`).
-/// - Under `< 96 %` DXGI VRAM with `small_grow_waiting` only: gently evicts at
+/// - Under `< 97 %` DXGI VRAM with `small_grow_waiting` only: gently evicts at
 ///   most `SAMPLED_EVICT_GROW_DRAIN_CAP` (16 MiB) of oldest idle textures
 ///   without latching `EVICTING = true`, unblocking `grow_small()` cleanly.
-/// - Otherwise delegates to [`sampled_evict_valve_plan`] (96 %/90 % hysteresis).
+/// - Otherwise delegates to [`sampled_evict_valve_plan`] (97 %/94 % hysteresis).
 #[cfg(any(windows, test))]
 fn sampled_evict_grow_drain_plan(
     active: bool,
@@ -4650,7 +4671,14 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         return (0, 0);
     }
     static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static PREV_LOAD_RESERVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static LAST_SAMPLED_EVICT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now_loading = load_reserve > 0;
+    let prev_loading = PREV_LOAD_RESERVE.swap(now_loading, Relaxed);
+    let mut evicting_now = EVICTING.load(Relaxed);
+    if sampled_evict {
+        evicting_now = sampled_evict_reset_on_load_end(evicting_now, prev_loading, now_loading);
+    }
     let need = match settings {
         _ if forced => u64::MAX,
         Some(((high, low, cap), [budget, used, ..])) => {
@@ -4661,13 +4689,14 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
                     && small_card_filled_cap(video).is_some_and(|lim| {
                         filled >= lim && !SMALL.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
                     });
-                let held_waiting = crate::descriptor::host::any_held_textures();
+                let held_starved =
+                    sampled_evict_held_starved(crate::descriptor::host::any_held_textures(), budget, used);
                 let valve_used = sampled_evict_net_used(used, pool_free, load_reserve);
                 sampled_evict_grow_drain_plan(
-                    EVICTING.load(Relaxed),
+                    evicting_now,
                     budget,
                     valve_used,
-                    held_waiting,
+                    held_starved,
                     small_grow_waiting,
                     cap,
                 )
@@ -9351,21 +9380,22 @@ float4 lit() : SV_Target { return 1.0; }
     }
 
     #[test]
-    fn sampled_evict_pressure_valve_uses_96_to_90_hysteresis_and_waiting_trigger() {
+    fn sampled_evict_pressure_valve_uses_97_to_94_hysteresis_and_waiting_trigger() {
         const MIB: u64 = 1 << 20;
         let budget = 3367 * MIB;
         let cap = 64 * MIB;
-        // Below 96 % with nothing waiting: valve stays closed (zero churn).
+        // Below 97 % (~3,266 MB) with nothing waiting: valve stays closed (zero churn).
         assert_eq!(sampled_evict_valve_plan(false, budget, 3150 * MIB, false, cap), (false, 0));
         assert_eq!(sampled_evict_valve_plan(false, budget, 3220 * MIB, false, cap), (false, 0));
-        // Crossing 96 % (~3,232 MB): valve opens and evicts gently up to cap.
-        assert_eq!(sampled_evict_valve_plan(false, budget, 3250 * MIB, false, cap), (true, cap));
-        // While open above 90 % (~3,030 MB): stays open, shrinking need near low watermark.
-        let (open, need) = sampled_evict_valve_plan(true, budget, 3060 * MIB, false, cap);
+        assert_eq!(sampled_evict_valve_plan(false, budget, 3260 * MIB, false, cap), (false, 0));
+        // Crossing 97 % (~3,266 MB): valve opens and evicts gently up to cap.
+        assert_eq!(sampled_evict_valve_plan(false, budget, 3280 * MIB, false, cap), (true, cap));
+        // While open above 94 % (~3,165 MB): stays open, shrinking need near low watermark.
+        let (open, need) = sampled_evict_valve_plan(true, budget, 3190 * MIB, false, cap);
         assert!(open && need > 0 && need < cap);
-        // Reaching <= 90 % with nothing waiting: valve closes and pauses completely.
-        assert_eq!(sampled_evict_valve_plan(true, budget, 3020 * MIB, false, cap), (false, 0));
-        // Indoor/new textures waiting on room open the valve even below 96 % (or <= 90 %).
+        // Reaching <= 94 % (~3,165 MB) with nothing waiting: valve closes and pauses completely.
+        assert_eq!(sampled_evict_valve_plan(true, budget, 3160 * MIB, false, cap), (false, 0));
+        // Genuinely VRAM-starved waiting slots open the valve even below 97 %.
         assert_eq!(sampled_evict_valve_plan(false, budget, 2950 * MIB, true, cap), (true, cap));
     }
 
@@ -9531,5 +9561,42 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(grow_small_budget_for(650 * MIB - drain, cap, 64 * MIB), 16 * MIB);
         // Once SMALL is drained (small_grow_waiting = false), eviction returns to completely quiet (0).
         assert_eq!(sampled_evict_grow_drain_plan(false, budget, 3179 * MIB, false, false, 64 * MIB), (false, 0));
+    }
+
+    #[test]
+    fn evicting_resets_cleanly_when_load_reserve_drops_to_zero() {
+        // Staying in load or staying in-world preserves existing latch state.
+        assert!(sampled_evict_reset_on_load_end(true, true, true));
+        assert!(sampled_evict_reset_on_load_end(true, false, false));
+        assert!(!sampled_evict_reset_on_load_end(false, false, false));
+        assert!(!sampled_evict_reset_on_load_end(false, false, true));
+        // The load_reserve > 0 -> 0 transition MUST clear EVICTING so the loading-screen
+        // burst never stays latched into healthy under-budget gameplay.
+        assert!(!sampled_evict_reset_on_load_end(true, true, false));
+        assert!(!sampled_evict_reset_on_load_end(false, true, false));
+    }
+
+    #[test]
+    fn healthy_in_world_vram_stays_evicting_no_even_with_non_vram_held_slots() {
+        const MIB: u64 = 1 << 20;
+        let budget = 3367 * MIB;
+        let cap = 64 * MIB;
+        // Healthy Run 64 range (3,133–3,220 MB, < 97 %): even if `any_held_textures()` is true
+        // due to the non-VRAM 650 MiB filled cap, `held_starved` stays false and `Evicting` stays off.
+        for used_mb in [3133, 3150, 3182, 3220] {
+            let used = used_mb * MIB;
+            let held_starved = sampled_evict_held_starved(true, budget, used);
+            assert!(!held_starved, "raw {used_mb} MB (< 97 %) must not flag VRAM starvation");
+            assert_eq!(
+                sampled_evict_grow_drain_plan(false, budget, used, held_starved, false, cap),
+                (false, 0),
+                "raw {used_mb} MB must stay in Evicting: no"
+            );
+        }
+        // Crossing >= 97 % (~3,266 MB) DOES flag held starvation and opens the valve, then closes at <= 94 % (~3,165 MB).
+        let high_used = 3275 * MIB;
+        assert!(sampled_evict_held_starved(true, budget, high_used));
+        assert_eq!(sampled_evict_grow_drain_plan(false, budget, high_used, true, false, cap), (true, cap));
+        assert_eq!(sampled_evict_grow_drain_plan(true, budget, 3160 * MIB, false, false, cap), (false, 0));
     }
 }

@@ -299,11 +299,12 @@ fn hot_textures() -> bool {
 /// Where in the turn's frames a texture's turn falls. By its 64 KB block
 /// alone, big textures at aligned addresses share one turn, so most of the
 /// bytes are hashed on one frame and little on the others.
-/// `VICTORY_TEXTURE_TURN_SPREAD=1` mixes the page number instead, so the
-/// same bytes spread over all the frames.
+/// On by default (mixing the page number so aligned textures spread evenly
+/// across all `HASH_EVERY` frames instead of piling onto one stutter frame);
+/// `VICTORY_TEXTURE_TURN_SPREAD=0` restores the unmixed 64 KB block phase.
 fn turn_phase(start: usize) -> u64 {
     static SPREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *SPREAD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_TURN_SPREAD").is_some_and(|v| v == "1")) {
+    if *SPREAD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_TURN_SPREAD").is_none_or(|v| v != "0")) {
         (start as u64 >> 12).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40
     } else {
         (start >> 16) as u64

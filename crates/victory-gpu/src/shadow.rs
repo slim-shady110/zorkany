@@ -7214,6 +7214,9 @@ thread_local! {
     /// Reusable per-thread buffer for lock-free [`crate::watch::writes_ahead_into`]
     /// results inside [`Shadow::update_free`] / [`Shadow::update_free_gaps`].
     static AHEAD_WRITTEN_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Reusable per-thread buffer for lock-free [`crate::watch::parts_written_into`]
+    /// results inside [`Shadow::copy_stale`].
+    static PARTS_SCRATCH: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Diagnostics: what Windows says of memory a copy found not write-watched
@@ -7421,8 +7424,11 @@ impl Shadow {
             let runs = if again_at.is_empty() {
                 runs
             } else {
-                let parts = crate::watch::parts_written(&again_at);
-                by_parts(runs, &again_at, &parts)
+                let mut parts = PARTS_SCRATCH.with(|c| c.take());
+                crate::watch::parts_written_into(&again_at, &mut parts);
+                let split = by_parts(runs, &again_at, &parts);
+                PARTS_SCRATCH.with(|c| *c.borrow_mut() = parts);
+                split
             };
             self.take_all(runs)
         };

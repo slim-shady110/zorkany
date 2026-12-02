@@ -13271,8 +13271,12 @@ impl Batch {
         }
         FRONT[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         lap = std::time::Instant::now();
-        if due.len() > 1 && !spans.is_empty() && crate::asked_for!("VICTORY_LARGE_TEXTURE_FIRST") {
-            largest_first(&mut due, |staging| staging.memory().1);
+        if due.len() > 1 && crate::toggled!("VICTORY_LARGE_TEXTURE_FIRST") {
+            if due.len() == 2 {
+                largest_first(&mut due, |staging| staging.memory().1);
+            } else {
+                due.sort_unstable_by(|a, b| b.memory().1.cmp(&a.memory().1));
+            }
         }
         let ahead_snap = &self.ahead_snap;
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
@@ -13416,6 +13420,13 @@ impl Batch {
             return;
         }
         let _textures = crate::timeline::span("textures brought up to date");
+        if self.due.len() > 1 && crate::toggled!("VICTORY_LARGE_TEXTURE_FIRST") {
+            if self.due.len() == 2 {
+                largest_first(&mut self.due, |staging| staging.memory().1);
+            } else {
+                self.due.sort_unstable_by(|a, b| b.memory().1.cmp(&a.memory().1));
+            }
+        }
         // The time counted is the time it took, not the threads' sum.
         let started = std::time::Instant::now();
         let before = PREPARING[2].load(Ordering::Relaxed);

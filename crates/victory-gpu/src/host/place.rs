@@ -344,13 +344,15 @@ pub(super) fn forwards(written: &[(usize, usize)], runs: &[&HostList]) -> Vec<Fo
     for (n, list) in runs.iter().enumerate() {
         for (i, step) in list.deferred().copies.iter().enumerate() {
             match step {
-                &Step::Fill(_, src, len, _) => found.extend(standing.fill((n, i), src, len)),
-                &Step::Copy(dst, _, len) => standing.written(dst, len),
                 Step::Placed(p) => {
                     let known = p.from.is_some() || !touches(written, p.src, p.src + p.len);
                     standing.copy((n, i), p.dst, p.len, known);
                 }
-                Step::Run(_) => standing.0.clear(),
+                &Step::Fill(_, src, len, _) if !standing.0.is_empty() => {
+                    found.extend(standing.fill((n, i), src, len));
+                }
+                &Step::Copy(dst, _, len) if !standing.0.is_empty() => standing.written(dst, len),
+                Step::Run(_) if !standing.0.is_empty() => standing.0.clear(),
                 _ => {}
             }
         }

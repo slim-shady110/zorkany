@@ -5624,12 +5624,11 @@ fn free_cut(runs: &[&HostList]) -> Option<usize> {
 /// Whether a submission's snapshots ([`crate::shadow::take_snapshots`]) are
 /// taken on the kept threads while the submitting thread brings the copies
 /// in the card's memory up to date, and waited for before anything writes
-/// the copies again (`VICTORY_SNAP_BESIDE=1`; off by default: one after the
-/// other on this thread). They touch other copies (no snapshots of copies
-/// in the card's memory), and only read the copies' CPU sides.
+/// the copies again (`VICTORY_SNAP_BESIDE=0` restores inline on this thread).
+/// They touch other copies (no snapshots of copies in the card's memory),
+/// and only read the copies' CPU sides.
 fn snap_beside() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_SNAP_BESIDE"))
+    crate::toggled!("VICTORY_SNAP_BESIDE")
 }
 
 /// Lists and the order they run in.
@@ -12120,7 +12119,8 @@ impl HostList {
                         copies += 1;
                     }
                     crate::port::filled(src, len);
-                    if let Some(f) = batch.forwards.iter().find(|f| f.fill == (n, i))
+                    if !batch.forwards.is_empty()
+                        && let Some(f) = batch.forwards.iter().find(|f| f.fill == (n, i))
                         && let Some((_, from)) = batch.kept.iter().find(|k| k.0 == f.copy)
                     {
                         let started = std::time::Instant::now();
@@ -12149,7 +12149,7 @@ impl HostList {
                     if free {
                         batch.title_written();
                     }
-                    let kept = batch.forwards.iter().any(|f| f.copy == (n, i));
+                    let kept = !batch.forwards.is_empty() && batch.forwards.iter().any(|f| f.copy == (n, i));
                     match p.prepare(free, kept) {
                         Some((bytes, true)) => {
                             if kept {
@@ -12648,6 +12648,9 @@ struct Batch {
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     ahead: ByCopy<(usize, usize)>,
+    /// One-entry hit cache for consecutive `Batch::add` lookups against `ahead`:
+    /// `(key, from, to)`, with `key == 0` meaning empty.
+    last_ahead: (usize, usize, usize),
     /// Reusable snapshot of `watch`'s `ahead` ranges across flushes (zero alloc),
     /// paired with the `watch::AHEAD_GEN` generation it was taken at so repeated
     /// flushes within a kept `VICTORY_ASK_FIRST=1` submission take 0 locks/clones.
@@ -12664,10 +12667,15 @@ struct Batch {
     /// Room for the submission's one asking's ranges, and for
     /// [`Batch::refresh_front`]'s walk over the steps.
     ranges: Vec<(usize, usize)>,
-    touches: Vec<Touch>,
     front_at: ByCopy<usize>,
     front_spans: Vec<(usize, usize, usize)>,
     front_given: Vec<u32>,
+    /// Resolved `(span_idx_in_self_spans, from, to)` pairs for
+    /// [`Batch::refresh_front`], avoiding ~8,300 `Arc<Shadow>` clones/drops
+    /// and a fresh `Vec` allocation per frame.
+    front_resolved: Vec<(usize, usize, usize)>,
+    /// Reusable texture-refresh staging list for [`Batch::refresh_front`].
+    front_due: Vec<std::sync::Arc<crate::texture::Staging>>,
     gpu_writes_seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     declared: Vec<Declared>,
     declared_at: ByCopy<usize>,
@@ -12720,30 +12728,36 @@ fn front_sift() -> bool {
     crate::toggled!("VICTORY_FRONT_SIFT")
 }
 
-/// [`front_sift`]: the spans that may copy something, in their order,
-/// using a pre-snapshotted `ahead_snap` so worker threads never contend on `JOURNAL`.
-fn sift_front(
-    spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+/// [`front_sift`]: filters `resolved` in place to the spans that may copy
+/// something, in their order, using a pre-snapshotted `ahead_snap` so worker
+/// threads never contend on `JOURNAL` and without cloning `Arc<Shadow>`.
+fn sift_front_indices(
+    spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+    resolved: &mut Vec<(usize, usize, usize)>,
     ahead_snap: &[(usize, usize)],
-) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+) {
     use std::sync::atomic::AtomicBool;
-    let keep: Vec<AtomicBool> = (0..spans.len()).map(|_| AtomicBool::new(false)).collect();
-    crate::shadow::wide_each_scoped(spans.len(), 8, &|lo, hi| {
+    let total = resolved.len();
+    let keep: Vec<AtomicBool> = (0..total).map(|_| AtomicBool::new(false)).collect();
+    let slice = resolved.as_slice();
+    crate::shadow::wide_each_scoped(total, 8, &|lo, hi| {
         for i in lo..hi {
-            let (shadow, from, to) = &spans[i];
-            if !shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
+            let (span_idx, from, to) = slice[i];
+            if !spans[span_idx].0.nothing_new_with(ahead_snap, from, to - from) {
                 keep[i].store(true, Ordering::Relaxed);
             }
         }
     });
-    let left: Vec<_> = spans
-        .into_iter()
-        .zip(keep.iter())
-        .filter(|(_, k)| k.load(Ordering::Relaxed))
-        .map(|(s, _)| s)
-        .collect();
-    FLUSHES[2].fetch_add((keep.len() - left.len()) as u64, Ordering::Relaxed);
-    left
+    let mut i = 0usize;
+    resolved.retain(|_| {
+        let k = keep[i].load(Ordering::Relaxed);
+        i += 1;
+        k
+    });
+    let skipped = (total - resolved.len()) as u64;
+    if skipped != 0 {
+        FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+    }
 }
 
 /// Chunking plan for [`Batch::refresh_front`]: heavy `due` textures run at
@@ -12803,48 +12817,85 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
     spans
 }
 
+/// Single-pass accumulator shared by [`front_spans_into`] and
+/// [`Batch::refresh_front`], avoiding an intermediate `Vec<Touch>` pass over
+/// tens of thousands of deferred steps per frame.
+struct FrontSpanAcc<'a> {
+    at: &'a mut ByCopy<usize>,
+    spans: &'a mut Vec<(usize, usize, usize)>,
+    given: &'a mut Vec<u32>,
+    part: u32,
+    last: usize,
+}
+
+impl<'a> FrontSpanAcc<'a> {
+    fn new(
+        at: &'a mut ByCopy<usize>,
+        spans: &'a mut Vec<(usize, usize, usize)>,
+        given: &'a mut Vec<u32>,
+    ) -> Self {
+        at.clear();
+        spans.clear();
+        given.clear();
+        Self { at, spans, given, part: 1, last: usize::MAX }
+    }
+
+    #[inline]
+    fn refresh(&mut self, copy: usize, from: usize, to: usize) {
+        // (Most come several times on end.)
+        let i = if self.spans.get(self.last).is_some_and(|s| s.0 == copy) {
+            self.last
+        } else {
+            *self.at.entry(copy).or_insert_with(|| {
+                self.spans.push((copy, usize::MAX, 0));
+                self.given.push(0);
+                self.spans.len() - 1
+            })
+        };
+        self.last = i;
+        if self.given[i] != self.part {
+            let span = &mut self.spans[i];
+            (span.1, span.2) = (span.1.min(from), span.2.max(to));
+        }
+    }
+
+    #[inline]
+    fn write(&mut self, copy: usize) {
+        let i = *self.at.entry(copy).or_insert_with(|| {
+            self.spans.push((copy, usize::MAX, 0));
+            self.given.push(0);
+            self.spans.len() - 1
+        });
+        self.given[i] = self.part;
+    }
+
+    #[inline]
+    fn part(&mut self) {
+        self.part += 1;
+    }
+
+    fn finish(self) {
+        self.spans.retain(|s| s.1 < s.2);
+    }
+}
+
+#[cfg(test)]
 fn front_spans_into(
     steps: impl Iterator<Item = Touch>,
     at: &mut ByCopy<usize>,
     spans: &mut Vec<(usize, usize, usize)>,
     given: &mut Vec<u32>,
 ) {
-    at.clear();
-    spans.clear();
-    given.clear();
-    let (mut part, mut last) = (1, usize::MAX);
+    let mut acc = FrontSpanAcc::new(at, spans, given);
     for step in steps {
         match step {
-            Touch::Refresh(copy, from, to) => {
-                // (Most come several times on end.)
-                let i = if spans.get(last).is_some_and(|s| s.0 == copy) {
-                    last
-                } else {
-                    *at.entry(copy).or_insert_with(|| {
-                        spans.push((copy, usize::MAX, 0));
-                        given.push(0);
-                        spans.len() - 1
-                    })
-                };
-                last = i;
-                if given[i] != part {
-                    let span = &mut spans[i];
-                    (span.1, span.2) = (span.1.min(from), span.2.max(to));
-                }
-            }
-            Touch::Write(copy) => {
-                let i = *at.entry(copy).or_insert_with(|| {
-                    spans.push((copy, usize::MAX, 0));
-                    given.push(0);
-                    spans.len() - 1
-                });
-                given[i] = part;
-            }
-            Touch::Part => part += 1,
+            Touch::Refresh(copy, from, to) => acc.refresh(copy, from, to),
+            Touch::Write(copy) => acc.write(copy),
+            Touch::Part => acc.part(),
             Touch::Title | Touch::Nothing => {}
         }
     }
-    spans.retain(|s| s.1 < s.2);
+    acc.finish();
 }
 
 /// What a step is to the copies' refreshes, for [`written_spans`].
@@ -12859,6 +12910,7 @@ enum Touch {
     Title,
     Nothing,
     /// Another part of the submission begins.
+    #[cfg_attr(not(test), allow(dead_code))]
     Part,
 }
 
@@ -12917,6 +12969,23 @@ mod written_spans_tests {
             .into_iter(),
         );
         assert_eq!(found, [(1, 10, 40), (2, 0, 5), (4, 7, 9)]);
+    }
+
+    #[test]
+    fn front_span_acc_matches_front_spans_and_clears_reused_buffers() {
+        let mut at = super::ByCopy::default();
+        let mut spans = vec![(99, 1, 2)];
+        let mut given = vec![7];
+        let mut acc = super::FrontSpanAcc::new(&mut at, &mut spans, &mut given);
+        acc.refresh(1, 10, 20);
+        acc.refresh(1, 12, 25);
+        acc.refresh(2, 0, 5);
+        acc.write(1);
+        acc.refresh(1, 0, 100);
+        acc.part();
+        acc.refresh(1, 30, 40);
+        acc.finish();
+        assert_eq!(spans, [(1, 10, 40), (2, 0, 5)]);
     }
 
     #[test]
@@ -13006,14 +13075,16 @@ impl Batch {
         self.kept.clear();
         self.fills.clear();
         self.ahead.clear();
+        self.last_ahead = (0, 0, 0);
         self.front = false;
         self.spans.clear();
         self.spans_at.clear();
         self.ranges.clear();
-        self.touches.clear();
         self.front_at.clear();
         self.front_spans.clear();
         self.front_given.clear();
+        self.front_resolved.clear();
+        self.front_due.clear();
         self.gpu_writes_seen.clear();
         self.declared.clear();
         self.declared_at.clear();
@@ -13086,8 +13157,15 @@ impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
-            return;
+        if self.last_ahead.0 == key && key != 0 {
+            if self.last_ahead.1 <= address && end <= self.last_ahead.2 {
+                return;
+            }
+        } else if let Some(&(from, to)) = self.ahead.get(&key) {
+            self.last_ahead = (key, from, to);
+            if from <= address && end <= to {
+                return;
+            }
         }
         match self.index.get(&key) {
             Some(&at) => {
@@ -13106,13 +13184,17 @@ impl Batch {
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
         if !self.front {
-            self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
+            self.ahead.remove(&key);
+            if self.last_ahead.0 == key {
+                self.last_ahead = (0, 0, 0);
+            }
         }
         if self.refreshes.is_empty() {
             return;
         }
-        let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
+        let Some(at) = self.index.remove(&key) else {
             return;
         };
         let (shadow, from, to) = self.refreshes.swap_remove(at);
@@ -13167,6 +13249,7 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
+        self.last_ahead = (0, 0, 0);
         self.textures.clear();
     }
 
@@ -13178,51 +13261,62 @@ impl Batch {
         if self.spans.is_empty() {
             self.copy_spans(runs);
         }
-        let mut due = Vec::new();
-        self.touches.clear();
+        self.front_due.clear();
+        let wide_tex = wide_textures();
+        let parts_sorted = parts.windows(2).all(|w| w[0] < w[1]);
+        let mut part_pos = 0usize;
+        let mut acc = FrontSpanAcc::new(&mut self.front_at, &mut self.front_spans, &mut self.front_given);
         for (n, list) in runs.iter().enumerate() {
-            if parts.contains(&n) {
-                self.touches.push(Touch::Part);
+            let is_part = if parts_sorted {
+                if parts.get(part_pos) == Some(&n) {
+                    part_pos += 1;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                parts.contains(&n)
+            };
+            if is_part {
+                acc.part();
             }
             for step in &list.deferred().copies {
                 match step {
                     Step::Refresh(shadow, at, len) => {
-                        self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
+                        acc.refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len);
                     }
-                    Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-                    Step::Texture(staging) if wide_textures() => {
-                        if self.texture_due(staging) {
-                            due.push(staging.clone());
+                    Step::GpuWrite(shadow, ..) => acc.write(std::sync::Arc::as_ptr(shadow) as usize),
+                    Step::Texture(staging) if wide_tex => {
+                        if self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize) {
+                            self.front_due.push(staging.clone());
                         }
                     }
                     _ => {}
                 }
             }
         }
-        front_spans_into(
-            self.touches.drain(..),
-            &mut self.front_at,
-            &mut self.front_spans,
-            &mut self.front_given,
-        );
-        let spans: Vec<_> = self
-            .front_spans
-            .drain(..)
-            .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
-            .collect();
-        self.front = true;
-        for (shadow, from, to) in &spans {
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
+        acc.finish();
+        self.front_resolved.clear();
+        self.front_resolved.reserve(self.front_spans.len());
+        self.ahead.reserve(self.front_spans.len());
+        self.last_ahead = (0, 0, 0);
+        for (key, from, to) in self.front_spans.drain(..) {
+            if let Some(&span_idx) = self.spans_at.get(&key)
+                && span_idx < self.spans.len()
+            {
+                self.front_resolved.push((span_idx, from, to));
+                self.ahead.insert(key, (from, to));
+            }
         }
+        self.front = true;
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
-        FLUSHES[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        FLUSHES[1].fetch_add(self.front_resolved.len() as u64, Ordering::Relaxed);
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Filter out spans known to copy nothing BEFORE `ask_ahead` and
         // `wide_each` so clean buffers never inflate `GetWriteWatch` ranges,
         // thread dispatch counts, or cross-core atomic contention on `FLUSHES[2]`.
-        let mut spans = spans;
         let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
         let mut lap = std::time::Instant::now();
@@ -13231,39 +13325,50 @@ impl Batch {
         // `ask_ahead` is skipped anyway, so fuse lock-free `nothing_new_with`
         // directly into the single parallel `wide_each_scoped` copy pass below
         // (eliminating the extra worker wakeup, heap allocations, and `JOURNAL`
-        // RwLock contention across ~9,400 refreshes/frame).
-        const FEW: usize = 256;
-        let fuse_noop = !batch && spans.len() > FEW && kept;
+        // RwLock contention across ~8,300 refreshes/frame).
+        const FUSE_FEW: usize = 64;
+        const SIFT_FEW: usize = 256;
+        let fuse_noop = !batch && self.front_resolved.len() > FUSE_FEW && kept;
         if !batch {
             crate::watch::ahead_snapshot_cached(&mut self.ahead_snap, &mut self.ahead_snap_gen);
         }
+        let spans_ref = &self.spans;
+        let resolved = &mut self.front_resolved;
+        let due = &mut self.front_due;
+        let ahead_snap = &self.ahead_snap;
         if fuse_noop {
             // Sifting is fused into the single parallel copy pass below.
-        } else if front_sift() && !batch && spans.len() > FEW {
-            spans = sift_front(spans, &self.ahead_snap);
+        } else if front_sift() && !batch && resolved.len() > SIFT_FEW {
+            sift_front_indices(spans_ref, resolved, ahead_snap);
         } else {
-            let all = spans.len();
+            let all = resolved.len();
             if batch {
-                let mut same = crate::shadow::nothing_new_all(spans.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
-                spans.retain(|_| !same.next().unwrap_or(false));
+                let mut same = crate::shadow::nothing_new_all(
+                    resolved.iter().map(|&(idx, from, to)| (&*spans_ref[idx].0, from, to)),
+                )
+                .into_iter();
+                resolved.retain(|_| !same.next().unwrap_or(false));
             } else {
-                let ahead_snap = &self.ahead_snap;
-                spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
+                resolved.retain(|&(idx, from, to)| !spans_ref[idx].0.nothing_new_with(ahead_snap, from, to - from));
             }
-            let skipped = (all - spans.len()) as u64;
+            let skipped = (all - resolved.len()) as u64;
             if skipped != 0 {
                 FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
             }
         }
-        if spans.is_empty() && due.is_empty() {
+        if resolved.is_empty() && due.is_empty() {
             SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return;
         }
         FRONT[0].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         lap = std::time::Instant::now();
-        let ahead = !kept && spans.len() > 1;
+        let ahead = !kept && resolved.len() > 1;
         if ahead {
-            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
+            let ranges: Vec<(usize, usize)> = resolved
+                .iter()
+                .filter(|&&(idx, _, _)| spans_ref[idx].0.asked_ahead())
+                .map(|&(_, from, to)| (from, to))
+                .collect();
             FRONT[3].fetch_add(ranges.len() as u64, Ordering::Relaxed);
             if !ranges.is_empty() {
                 crate::watch::ask_ahead(&ranges);
@@ -13273,44 +13378,46 @@ impl Batch {
         lap = std::time::Instant::now();
         if due.len() > 1 && crate::toggled!("VICTORY_LARGE_TEXTURE_FIRST") {
             if due.len() == 2 {
-                largest_first(&mut due, |staging| staging.memory().1);
+                largest_first(due, |staging| staging.memory().1);
             } else {
                 due.sort_unstable_by(|a, b| b.memory().1.cmp(&a.memory().1));
             }
         }
-        let ahead_snap = &self.ahead_snap;
-        FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        if due.is_empty() && spans.len() < 4 && !fuse_noop {
+        FLUSHES[3].fetch_add(resolved.len() as u64, Ordering::Relaxed);
+        if due.is_empty() && resolved.len() < 4 && !fuse_noop {
             // Tiny buffer-only flush: run inline without waking worker threads.
             let mut copied_bytes = 0u64;
-            for (shadow, from, to) in &spans {
-                copied_bytes += Self::update_batch(ahead_snap, shadow, *from, *to) as u64;
+            for &(idx, from, to) in resolved.iter() {
+                copied_bytes += Self::update_batch(ahead_snap, &spans_ref[idx].0, from, to) as u64;
             }
             if copied_bytes > 0 {
                 PREPARING[1].fetch_add(copied_bytes, Ordering::Relaxed);
             }
         } else {
             // Heavy `due` textures run at grain 1 (first, one per worker) while
-            // buffer `spans` run at grain 8 when large/fused, cutting atomic
-            // work-stealing overhead 8x in a single worker-pool launch.
-            let (span_grain, total_units) = refresh_front_plan(due.len(), spans.len(), fuse_noop);
+            // buffer `resolved` spans run at grain 8 when large/fused, cutting
+            // atomic work-stealing overhead 8x in a single worker-pool launch.
+            let (span_grain, total_units) = refresh_front_plan(due.len(), resolved.len(), fuse_noop);
+            let resolved_slice = resolved.as_slice();
+            let due_slice = due.as_slice();
             crate::shadow::wide_each_scoped(total_units, 1, &|lo, hi| {
                 let mut noops = 0u64;
                 let mut copied_bytes = 0u64;
                 for unit in lo..hi {
                     // The textures first: they are the longer pieces.
-                    let Some(chunk) = unit.checked_sub(due.len()) else {
-                        due[unit].refresh();
+                    let Some(chunk) = unit.checked_sub(due_slice.len()) else {
+                        due_slice[unit].refresh();
                         continue;
                     };
                     let s_lo = chunk * span_grain;
-                    let s_hi = (s_lo + span_grain).min(spans.len());
-                    for (shadow, from, to) in &spans[s_lo..s_hi] {
-                        if fuse_noop && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
+                    let s_hi = (s_lo + span_grain).min(resolved_slice.len());
+                    for &(idx, from, to) in &resolved_slice[s_lo..s_hi] {
+                        let shadow = &spans_ref[idx].0;
+                        if fuse_noop && shadow.nothing_new_with(ahead_snap, from, to - from) {
                             noops += 1;
                             continue;
                         }
-                        copied_bytes += Self::update_batch(ahead_snap, shadow, *from, *to) as u64;
+                        copied_bytes += Self::update_batch(ahead_snap, shadow, from, to) as u64;
                     }
                 }
                 if noops > 0 {
@@ -13325,9 +13432,11 @@ impl Batch {
         if ahead {
             crate::watch::ask_ahead_done();
         }
+        let had_due = !due.is_empty();
+        due.clear();
         // The time counted is the wall-clock time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
-        if !due.is_empty() {
+        if had_due {
             let tex_summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before[1]);
             PREPARING[2].fetch_sub(tex_summed, Ordering::Relaxed);
         }

@@ -519,6 +519,38 @@ fn wait_budget() -> Duration {
     })
 }
 
+/// Waiting allowed per title frame for non-screen draws (and memory-short
+/// screen passes) once the title is in-world (`>= 500` draws in a presented
+/// frame). On a warmed pipeline library, fast library loads finish in ~15–20 ms
+/// while brand-new area driver compiles take ~5 s (serialized under `memguard`
+/// on 24 GB hosts): capping in-world waits to 60 ms lets library loads land on
+/// the first frame without stalling `VICTORY_THIN` for 500 ms/frame (~3.0 fps
+/// hitches in Run 62) while new-area PSOs compile asynchronously in the
+/// background.
+///
+/// `VICTORY_PIPELINE_WORLD_WAIT_MS=<ms>` overrides explicitly; if unset and
+/// `VICTORY_PIPELINE_WAIT_MS` was set explicitly, that explicit value wins.
+fn world_wait_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let base = wait_budget();
+        let explicit_world = std::env::var("VICTORY_PIPELINE_WORLD_WAIT_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        let explicit_base = std::env::var_os("VICTORY_PIPELINE_WAIT_MS").is_some();
+        let budget = match explicit_world {
+            Some(ms) => Duration::from_millis(ms),
+            None if explicit_base => base,
+            None => Duration::from_millis(60).min(base),
+        };
+        tracing::info!(
+            millis = budget.as_millis() as u64,
+            "in-world host pipeline wait budget per frame (VICTORY_PIPELINE_WORLD_WAIT_MS)"
+        );
+        budget
+    })
+}
+
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
 /// 10 s; 0: like the others). Below the title's 30 s watchdog.
 fn screen_budget() -> Duration {
@@ -926,10 +958,29 @@ fn since_epoch_us() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
 }
 
-/// A frame reached our window.
-pub(crate) fn presented() {
+/// Whether the title has presented an in-world frame (`>= 500` draws in one
+/// frame, matching `capture.rs`). Boot screens, loading screens, and menus keep
+/// the full [`wait_budget`]; once in-world, non-screen draws switch to
+/// [`world_wait_budget`].
+static IN_WORLD: AtomicBool = AtomicBool::new(false);
+/// Cumulative draw count at the previous [`presented`] call.
+static LAST_DRAWN: AtomicU64 = AtomicU64::new(0);
+
+/// A frame reached our window (`drawn`: cumulative draws since start).
+pub(crate) fn presented(drawn: u64) {
     if held_limit().is_some() {
         PRESENTED_US.store(since_epoch_us() + 1, Ordering::Relaxed);
+    }
+    if !IN_WORLD.load(Ordering::Relaxed) {
+        let prev = LAST_DRAWN.swap(drawn, Ordering::Relaxed);
+        if drawn.saturating_sub(prev) >= 500 && !IN_WORLD.swap(true, Ordering::Release) {
+            let ms = world_wait_budget().as_millis() as u64;
+            tracing::info!(
+                draws = drawn.saturating_sub(prev),
+                world_wait_ms = ms,
+                "in-world gameplay detected: non-screen pipeline wait budget lowered (VICTORY_PIPELINE_WORLD_WAIT_MS)"
+            );
+        }
     }
 }
 
@@ -1011,8 +1062,37 @@ fn screen_wait_once() -> bool {
 /// dropped that frame, as any draw's are past its budget (the layer does not
 /// clear the target: it keeps what it held), and the compile is asked again
 /// a second later.
+/// Pure budget selector for [`budget_for`]: critical screen passes keep
+/// `screen_dur` (10 s) unless memory is short; boot/loading frames use `base`
+/// (500 ms); once in-world, non-screen draws (and memory-short screen passes)
+/// use `world` (60 ms) so background PSO compiles never tank gameplay to 3 fps.
+fn budget_for_state(
+    screen: bool,
+    memory_short: bool,
+    in_world: bool,
+    base: Duration,
+    world: Duration,
+    screen_dur: Duration,
+) -> Duration {
+    if screen && !memory_short {
+        screen_dur
+    } else if in_world {
+        world
+    } else {
+        base
+    }
+}
+
+#[cfg(test)]
 fn budget_for(screen: bool, memory_short: bool) -> Duration {
-    if screen && !memory_short { screen_budget() } else { wait_budget() }
+    budget_for_state(
+        screen,
+        memory_short,
+        IN_WORLD.load(Ordering::Acquire),
+        wait_budget(),
+        world_wait_budget(),
+        screen_budget(),
+    )
 }
 
 /// Waits for `p` while frame `frame` has budget left.
@@ -1021,17 +1101,23 @@ fn wait(p: &Pending, frame: u64) {
     if screen && p.ran_out.load(Ordering::Relaxed) {
         return;
     }
-    let budget = budget_for(screen, crate::compilemem::waiting_for_memory());
+    let memory_short = crate::compilemem::waiting_for_memory();
+    let in_world = IN_WORLD.load(Ordering::Acquire);
+    let budget = budget_for_state(screen, memory_short, in_world, wait_budget(), world_wait_budget(), screen_budget());
     let room = held_room();
     if budget.is_zero() || room.is_some_and(|r| r.is_zero()) {
         return;
     }
-    if !screen
-        && wait_free_only()
-        && p.queue_state.load(Ordering::Relaxed) != MAKING
-        && GENERAL_BUSY.load(Ordering::Relaxed) >= GENERAL_WORKERS.load(Ordering::Relaxed)
-    {
-        return;
+    if !screen && p.queue_state.load(Ordering::Relaxed) != MAKING {
+        if in_world && memory_short {
+            // A serialized compile is already waiting for memory admission;
+            // waiting on a queued non-screen pipeline that has not even started
+            // cannot succeed inside this frame.
+            return;
+        }
+        if wait_free_only() && GENERAL_BUSY.load(Ordering::Relaxed) >= GENERAL_WORKERS.load(Ordering::Relaxed) {
+            return;
+        }
     }
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now); of the passes over the screen too.
@@ -1973,6 +2059,25 @@ mod tests {
         wait(&p, u64::MAX - 7);
         let took = began.elapsed();
         assert!(took >= wait_budget() / 2 && took < wait_budget() + Duration::from_millis(400), "{took:?}");
+    }
+
+    #[test]
+    fn in_world_non_screen_draws_use_short_wait_budget_while_boot_and_screen_stay_intact() {
+        let base = Duration::from_millis(500);
+        let world = Duration::from_millis(60);
+        let screen = Duration::from_secs(10);
+        // Boot/loading (in_world = false): unchanged budgets.
+        assert_eq!(budget_for_state(true, false, false, base, world, screen), screen);
+        assert_eq!(budget_for_state(true, true, false, base, world, screen), base);
+        assert_eq!(budget_for_state(false, false, false, base, world, screen), base);
+        assert_eq!(budget_for_state(false, true, false, base, world, screen), base);
+        // In-world gameplay (in_world = true): screen passes keep 10 s unless memory-short,
+        // while non-screen draws drop to the 60 ms world budget.
+        assert_eq!(budget_for_state(true, false, true, base, world, screen), screen);
+        assert_eq!(budget_for_state(true, true, true, base, world, screen), world);
+        assert_eq!(budget_for_state(false, false, true, base, world, screen), world);
+        assert_eq!(budget_for_state(false, true, true, base, world, screen), world);
+        assert_eq!(world_wait_budget(), Duration::from_millis(60));
     }
 
     /// A draw waiting for a pass over the screen stops waiting as soon as the

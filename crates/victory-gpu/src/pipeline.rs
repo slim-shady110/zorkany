@@ -598,10 +598,10 @@ pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
     !this.is_null() && pipeline(this).shaders.iter().any(|s| f(s))
 }
 
-/// A frame reached our window (`VICTORY_HELD_FRAME_MS`).
+/// A frame reached our window (`VICTORY_HELD_FRAME_MS`, in-world wait budget).
 #[cfg(windows)]
-pub(crate) fn presented() {
-    make::presented();
+pub(crate) fn presented(drawn: u64) {
+    make::presented(drawn);
 }
 
 /// Host pipelines queued and not made yet.

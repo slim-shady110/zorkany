@@ -14669,7 +14669,7 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND, first: i32, retry: Option<i32>) {
-        crate::pipeline::presented();
+        crate::pipeline::presented(crate::draw::drawn());
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]

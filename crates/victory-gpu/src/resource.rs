@@ -1821,7 +1821,8 @@ pub(crate) fn make_small(this: This) -> bool {
     // views do not replace it (`want_level`) before there is room.
     if let Some((host, _)) = made.as_ref() {
         SMALL_WHY[4].fetch_add(1, Relaxed);
-        if host.base > 0 && r.host.small.load(Relaxed) == 0 {
+        let cap = cap_base(this, r);
+        if host.base > cap && r.host.small.load(Relaxed) == 0 {
             r.host.small.store(host.base, Relaxed);
             drop(made);
             SMALL.lock().unwrap_or_else(|e| e.into_inner()).push(this as usize);
@@ -1925,10 +1926,13 @@ pub(crate) fn grow_small(most: u64) -> usize {
             let cap = cap_base(at as This, r);
             let floor = if asked == u32::MAX { cap } else { base_level(&r.desc, asked).max(cap) };
             if made.as_ref().is_some_and(|(host, _)| host.base > floor) {
+                let now = crate::host::moment();
                 crate::texture::unstage(at as This);
                 r.host.grown.store(true, Relaxed);
+                r.host.used.store(now, Relaxed);
+                r.host.slot_returned.store(now.max(1), Relaxed);
                 if let Some(old) = made.take() {
-                    REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+                    REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((now, old));
                 }
                 drop(made);
                 // Its slots are due at the next pass, which makes the copy
@@ -2446,6 +2450,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             SLOT_EVICT[4].fetch_add(u64::from(!crate::host::long_ago(evicted, FAST_BACK_MS, 0)), Relaxed);
             SLOT_EVICT[5].fetch_add(now.wrapping_sub(evicted) & 0xffff_ffff, Relaxed);
             r.host.slot_returned.store(now.max(1), Relaxed);
+        } else if r.host.grown.load(Relaxed) {
+            // Protect freshly grown copies for `PROTECT_MS` (60 s) so outdoor
+            // textures promoted from small mip tails cannot be re-evicted 2 s later.
+            r.host.slot_returned.store(crate::host::moment().max(1), Relaxed);
         }
     }
     let now = crate::host::moment();
@@ -3946,6 +3954,18 @@ const SAMPLED_EVICT_OVER_BUDGET_FRAMES: u64 = 16;
 /// Gentle per-sweep eviction cap when under budget (64 MiB/sweep).
 #[cfg(any(windows, test))]
 const SAMPLED_EVICT_SWEEP_CAP: u64 = 64 << 20;
+/// Gentle drain cap (16 MiB/sweep) when genuinely small textures are waiting
+/// to grow at the 4 GB filled-texture cap while DXGI VRAM is still under 96 %.
+#[cfg(any(windows, test))]
+const SAMPLED_EVICT_GROW_DRAIN_CAP: u64 = 16 << 20;
+/// Minimum interval (ms) between bindless `VICTORY_SAMPLED_EVICT=1` sweeps
+/// while under budget: prevents `slot_look_aside` from firing 4 back-to-back
+/// 64 MiB sweeps inside one second (211.5 MB / 2,883 textures in Run 63).
+#[cfg(any(windows, test))]
+const SAMPLED_EVICT_COOLDOWN_MS: u64 = 1_000;
+/// Faster sweep cadence (ms) when genuinely over DXGI local VRAM budget.
+#[cfg(any(windows, test))]
+const SAMPLED_EVICT_OVER_BUDGET_COOLDOWN_MS: u64 = 500;
 /// Faster per-sweep eviction cap ONLY while real DXGI local VRAM is over budget (128 MiB/sweep).
 #[cfg(any(windows, test))]
 const SAMPLED_EVICT_OVER_BUDGET_CAP: u64 = 128 << 20;
@@ -4095,6 +4115,72 @@ fn sampled_evict_valve_plan(
     let excess = used.saturating_sub(low);
     let need = if waiting_for_room { excess.max(cap) } else { excess }.min(cap);
     (true, need)
+}
+
+/// Minimum interval (ms) between bindless `VICTORY_SAMPLED_EVICT=1` sweeps:
+/// zero during initial world load burst, 500 ms over DXGI budget, 1,000 ms
+/// under budget so sweeps never fire 4× in one second.
+#[cfg(any(windows, test))]
+fn sampled_evict_cooldown_ms(over_budget: bool, load_burst: bool) -> u64 {
+    if load_burst {
+        0
+    } else if over_budget {
+        SAMPLED_EVICT_OVER_BUDGET_COOLDOWN_MS
+    } else {
+        SAMPLED_EVICT_COOLDOWN_MS
+    }
+}
+
+/// Whether enough wall-clock time has elapsed since `last_ms` for the next
+/// bindless eviction sweep (`last_ms == 0` is always ready).
+#[cfg(any(windows, test))]
+fn sampled_evict_cooldown_ready(last_ms: u64, now_ms: u64, cooldown_ms: u64) -> bool {
+    cooldown_ms == 0 || last_ms == 0 || now_ms.saturating_sub(last_ms) >= cooldown_ms
+}
+
+/// Whether BOTH wall-clock idle time (`elapsed_ms >= min_idle_ms`) AND frame
+/// count (`elapsed_frames >= min_frames`) are satisfied: high indoor FPS can
+/// never shorten the 45 s under-budget wall-clock window.
+#[cfg(test)]
+fn sampled_evict_idle_met(elapsed_ms: u64, elapsed_frames: u64, min_idle_ms: u64, min_frames: u64) -> bool {
+    elapsed_ms >= min_idle_ms && elapsed_frames >= min_frames
+}
+
+/// Whether a texture's `slot_returned` `moment` stamp is still inside the
+/// `protect_ms` (60 s) post-return / post-growth shield against `within_2s`
+/// re-eviction.
+#[cfg(any(windows, test))]
+fn sampled_evict_protected(returned_stamp: u64, now_stamp: u64, protect_ms: u64) -> bool {
+    if returned_stamp == 0 {
+        return false;
+    }
+    let tenths = (now_stamp & 0xffff_ffff).saturating_sub(returned_stamp & 0xffff_ffff);
+    tenths.saturating_mul(100) < protect_ms
+}
+
+/// Extended small-card bindless eviction valve separating hard VRAM / held-slot
+/// pressure from genuinely small textures waiting to grow at the 650 MiB filled
+/// cap:
+/// - Under `< 96 %` DXGI VRAM with `!held_waiting && !small_grow_waiting`:
+///   stays strictly quiet (`(false, 0)`).
+/// - Under `< 96 %` DXGI VRAM with `small_grow_waiting` only: gently evicts at
+///   most `SAMPLED_EVICT_GROW_DRAIN_CAP` (16 MiB) of oldest idle textures
+///   without latching `EVICTING = true`, unblocking `grow_small()` cleanly.
+/// - Otherwise delegates to [`sampled_evict_valve_plan`] (96 %/90 % hysteresis).
+#[cfg(any(windows, test))]
+fn sampled_evict_grow_drain_plan(
+    active: bool,
+    budget: u64,
+    used: u64,
+    held_waiting: bool,
+    small_grow_waiting: bool,
+    cap: u64,
+) -> (bool, u64) {
+    let (on, need) = sampled_evict_valve_plan(active, budget, used, held_waiting, cap);
+    if need > 0 || !small_grow_waiting {
+        return (on, need);
+    }
+    (false, cap.min(SAMPLED_EVICT_GROW_DRAIN_CAP))
 }
 
 /// For the frame-rate line, with `VICTORY_SLOT_EVICT=1`: what [`slot_evict`]
@@ -4548,7 +4634,15 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let (evict_idle_ms, evict_frames, protect_ms) =
         slot_evict_windows(over_budget, load_burst, idle_ms, frames, sampled_evict, sampled_evict_min_idle_ms());
     let ring_frame = if sampled_evict { crate::sampled::world_frame(frame) } else { frame };
-    let cutoff = record_frame_ring(ring_frame, world_ms, evict_idle_ms);
+    let cutoff = record_frame_ring(ring_frame, world_ms, evict_idle_ms).and_then(|c| {
+        if sampled_evict {
+            // Require BOTH wall-clock `world_ms >= evict_idle_ms` (from the ring)
+            // AND `ring_frame >= evict_frames` frames elapsed.
+            ring_frame.checked_sub(evict_frames).map(|max_frame| c.min(max_frame))
+        } else {
+            Some(c)
+        }
+    });
     // (After the ring above, which a flush reads with the switch off too.)
     // A flush needs neither the switch nor the card's numbers.
     let settings = slot_evict_settings().zip(video);
@@ -4556,19 +4650,27 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         return (0, 0);
     }
     static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static LAST_SAMPLED_EVICT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let need = match settings {
         _ if forced => u64::MAX,
         Some(((high, low, cap), [budget, used, ..])) => {
             let cap = slot_evict_cap(over_budget, load_burst, cap, sampled_evict);
             let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
             let (on, need) = if sampled_evict && small_card(budget) {
-                let small_waiting = card_kept == 0
+                let small_grow_waiting = card_kept == 0
                     && small_card_filled_cap(video).is_some_and(|lim| {
                         filled >= lim && !SMALL.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
                     });
-                let waiting_for_room = crate::descriptor::host::any_held_textures() || small_waiting;
+                let held_waiting = crate::descriptor::host::any_held_textures();
                 let valve_used = sampled_evict_net_used(used, pool_free, load_reserve);
-                sampled_evict_valve_plan(EVICTING.load(Relaxed), budget, valve_used, waiting_for_room, cap)
+                sampled_evict_grow_drain_plan(
+                    EVICTING.load(Relaxed),
+                    budget,
+                    valve_used,
+                    held_waiting,
+                    small_grow_waiting,
+                    cap,
+                )
             } else {
                 let room_eff = room_line(budget).saturating_sub(face_headroom_bytes());
                 // Counted as the texture queue counts it, what is kept for card
@@ -4599,10 +4701,20 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     if need == 0 {
         return (0, 0);
     }
+    if sampled_evict {
+        let cooldown = sampled_evict_cooldown_ms(over_budget, load_burst);
+        let last = LAST_SAMPLED_EVICT_MS.load(Relaxed);
+        if !sampled_evict_cooldown_ready(last, now_ms, cooldown) {
+            return (0, 0);
+        }
+    }
     // Not yet a frame `evict_idle_ms` back: nothing is known idle by its slots.
     let Some(cutoff) = cutoff else {
         return (0, 0);
     };
+    if sampled_evict {
+        LAST_SAMPLED_EVICT_MS.store(now_ms.max(1), Relaxed);
+    }
     let job = SlotJob { need, evict_idle_ms, frames: evict_frames, frame, cutoff, protect_ms, flush };
     // A flush (F7, F8) says at once what it let go, so it looks here.
     if !forced && slot_evict_aside() {
@@ -4853,8 +4965,12 @@ fn slot_still_victim(victim: &SlotVictim, job: &SlotJob) -> bool {
         all.contains(&victim.at) && {
             // SAFETY: in the table, which is held.
             let r = unsafe { &*(victim.at as *const Resource) };
+            let back = r.host.slot_returned.load(Relaxed);
+            let protected = job.flush != FLUSH_HARD
+                && sampled_evict_protected(back, crate::host::moment(), job.protect_ms);
             let stamp = r.host.used.load(Relaxed);
-            stamp != 0
+            !protected
+                && stamp != 0
                 && crate::host::long_ago(stamp, job.evict_idle_ms, job.frames)
                 && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(host, _)| {
                     std::sync::Arc::strong_count(host) == 1
@@ -4902,6 +5018,7 @@ fn slot_apply(victims: Vec<SlotVictim>, job: &SlotJob, again: bool) -> (u64, u64
                     if idle {
                         // As the sweep lets a copy go (`let_go_idle`).
                         crate::texture::unstage(at as This);
+                        r.host.small.store(0, Relaxed);
                         r.host.wanted.store(u32::MAX, Relaxed);
                         r.host.used.store(0, Relaxed);
                         r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
@@ -9357,5 +9474,62 @@ float4 lit() : SV_Target { return 1.0; }
         // During load (load_reserve > 0): ignores pool_free so 5 s load-burst stays intact for 69 GDDR6 buffers.
         let load_res = sampled_evict_load_reserve(432 * MIB, 332 * MIB);
         assert_eq!(sampled_evict_net_used(2700 * MIB, 200 * MIB, load_res), 2700 * MIB + load_res);
+    }
+
+    #[test]
+    fn high_fps_indoor_frames_do_not_accelerate_wall_clock_eviction() {
+        const MIB: u64 = 1 << 20;
+        let budget = 3367 * MIB;
+        let (min_idle_ms, min_frames, _) = slot_evict_windows(false, false, 5_000, 4, true, 45_000);
+        assert_eq!((min_idle_ms, min_frames), (45_000, 24));
+        // 300 indoor frames at 12.5 FPS = only 24 s wall-clock: must NOT satisfy 45 s idle!
+        assert!(!sampled_evict_idle_met(24_000, 300, min_idle_ms, min_frames));
+        // 50 s wall-clock but only 10 frames (e.g. stalled frame): must NOT satisfy min_frames!
+        assert!(!sampled_evict_idle_met(50_000, 10, min_idle_ms, min_frames));
+        // Only when BOTH >= 45 s wall-clock AND >= 24 frames hold may eviction consider the slot.
+        assert!(sampled_evict_idle_met(45_000, 24, min_idle_ms, min_frames));
+        assert!(sampled_evict_idle_met(60_000, 750, min_idle_ms, min_frames));
+        // Under < 96 % DXGI VRAM with nothing held/waiting: bindless eviction stays strictly quiet.
+        assert_eq!(sampled_evict_grow_drain_plan(false, budget, 3179 * MIB, false, false, 64 * MIB), (false, 0));
+        // Under budget, cooldown caps sweeps to at most 1 per second (no 4×64 MiB bursts in 1 s).
+        assert_eq!(sampled_evict_cooldown_ms(false, false), 1_000);
+        assert_eq!(sampled_evict_cooldown_ms(true, false), 500);
+        assert_eq!(sampled_evict_cooldown_ms(true, true), 0);
+        assert!(sampled_evict_cooldown_ready(0, 100, 1_000));
+        assert!(!sampled_evict_cooldown_ready(10_000, 10_250, 1_000));
+        assert!(sampled_evict_cooldown_ready(10_000, 11_000, 1_000));
+    }
+
+    #[test]
+    fn freshly_returned_or_grown_textures_are_protected_from_within_2s_reeviction() {
+        let make_moment = |frame: u64, tenths: u64| (frame << 32) | (tenths & 0xffff_ffff);
+        let t0 = make_moment(1_000, 5_000);
+        // Unprotected if never returned/grown.
+        assert!(!sampled_evict_protected(0, t0, PROTECT_MS));
+        // Protected at 0 s, 2 s (within_2s window), 30 s, and 59.9 s.
+        assert!(sampled_evict_protected(t0, t0, PROTECT_MS));
+        assert!(sampled_evict_protected(t0, make_moment(1_020, 5_020), PROTECT_MS));
+        assert!(sampled_evict_protected(t0, make_moment(1_300, 5_300), PROTECT_MS));
+        assert!(sampled_evict_protected(t0, make_moment(1_600, 5_599), PROTECT_MS));
+        // Protection expires cleanly at >= 60.0 s (600 tenths).
+        assert!(!sampled_evict_protected(t0, make_moment(1_600, 5_600), PROTECT_MS));
+    }
+
+    #[test]
+    fn grow_small_drains_genuinely_small_textures_without_deadlocking_at_650_mib_cap() {
+        const MIB: u64 = 1 << 20;
+        let budget = 3367 * MIB;
+        let cap = Some(650 * MIB);
+        // At 650 MiB filled cap, grow_small_budget returns 0 until eviction frees room.
+        assert_eq!(grow_small_budget_for(650 * MIB, cap, 64 * MIB), 0);
+        // When genuinely small textures wait at the 650 MiB cap while DXGI VRAM is < 96 %,
+        // slot_evict gently drains at most 16 MiB (not full-blast 64 MiB) without latching EVICTING=true.
+        let (latched, drain) = sampled_evict_grow_drain_plan(false, budget, 3179 * MIB, false, true, 64 * MIB);
+        assert!(!latched, "gentle grow drain must not latch full-blast hysteresis");
+        assert_eq!(drain, 16 * MIB);
+        // Once that 16 MiB drain drops filled to 634 MiB, grow_small_budget opens 16 MiB to grow waiting textures!
+        assert_eq!(grow_small_budget_for(650 * MIB - drain, cap, 64 * MIB), 16 * MIB);
+        // Once SMALL is drained (small_grow_waiting = false), eviction returns to completely quiet (0).
+        assert_eq!(sampled_evict_grow_drain_plan(false, budget, 3179 * MIB, false, false, 64 * MIB), (false, 0));
     }
 }

@@ -5843,6 +5843,23 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// Maximum landed flight batches queued before `send_late` drains inline as a
+/// back-pressure safety valve so idle command lists never starve.
+const ASYNC_LAND_BACKPRESSURE: usize = 8;
+
+/// Whether `send_late` leaves `land()` and `bury()` to `victory-late-wait`
+/// (`late_helper`, which `relay_land` already wakes on every landing) instead
+/// of running them synchronously on the submitting thread (`VICTORY_ASYNC_LAND=0`
+/// restores synchronous `land()`/`bury()`).
+fn async_land() -> bool {
+    crate::toggled!("VICTORY_ASYNC_LAND")
+}
+
+#[inline]
+fn should_land_inline(relay_on: bool, async_on: bool, queued: usize) -> bool {
+    !(relay_on && async_on) || queued > ASYNC_LAND_BACKPRESSURE
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
@@ -8919,10 +8936,33 @@ impl Host {
         drop(submitted);
         // Published: the helper thread does it, poked by every landing
         // ([`late_helper`]), and this one goes on to the next submission.
+        // With `VICTORY_RELAY` active (`relay() == true`), `late_helper`
+        // already runs `land()` + `bury()` on its own core whenever
+        // `relay_land` pokes it; running them synchronously on the submit
+        // thread as well stole ~12.9 ms/frame (up to 101.9 ms spikes) in
+        // Run 61. Leave them to `late_helper` unless back-pressure builds.
         if !apart {
-            let _landing = crate::timeline::span("landed lists reset and given back");
-            land();
-            bury(FINISHED.load(Ordering::Acquire));
+            let inline = if relay() && async_land() {
+                let mut l = line();
+                let queued = l.landed.len();
+                if should_land_inline(true, true, queued) {
+                    true
+                } else {
+                    if queued > 0 && !l.poke {
+                        l.poke = true;
+                        drop(l);
+                        LINE_MOVED.notify_one();
+                    }
+                    false
+                }
+            } else {
+                true
+            };
+            if inline {
+                let _landing = crate::timeline::span("landed lists reset and given back");
+                land();
+                bury(FINISHED.load(Ordering::Acquire));
+            }
         }
         AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
@@ -18481,6 +18521,16 @@ void main(uint3 tid : SV_DispatchThreadID) {
         unsafe { host.device.CreateHeap(&heap_desc, &mut heap) }.expect("2 MiB texture heap");
         let heap = heap.unwrap();
         assert!(set_residency_priority(&host.device, &heap, ResidencyTier::Low));
+    }
+
+    #[test]
+    fn async_land_defers_to_helper_until_backpressure_limit() {
+        use crate::host::{ASYNC_LAND_BACKPRESSURE, should_land_inline};
+        assert!(!should_land_inline(true, true, 0));
+        assert!(!should_land_inline(true, true, ASYNC_LAND_BACKPRESSURE));
+        assert!(should_land_inline(true, true, ASYNC_LAND_BACKPRESSURE + 1));
+        assert!(should_land_inline(true, false, 0));
+        assert!(should_land_inline(false, true, 0));
     }
 }
 

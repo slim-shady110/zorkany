@@ -1412,15 +1412,170 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 
+/// Thread-local RAII batch for adjacent legacy texture state transitions on a
+/// `HostList`: collects transitions from `ensure_state` / `HostList::settle`
+/// during a draw/dispatch bind or multi-texture copy, coalesces consecutive
+/// transitions on the same texture (`A -> B` + `B -> C` -> `A -> C`,
+/// `A -> B` + `B -> A` -> no-op), and emits them in a single `ResourceBarrier`
+/// call on flush/drop.
+#[cfg(windows)]
+mod transition_batch {
+    use std::cell::RefCell;
+
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_STATES as State, ID3D12Resource,
+    };
+    use windows::core::Interface;
+
+    use crate::host::HostList;
+
+    pub(super) fn coalesce<T: Copy>(items: &mut Vec<(usize, T, u32, u32)>, raw: usize, tex: T, before: u32, after: u32) {
+        if before == after {
+            return;
+        }
+        if let Some(idx) = items.iter().position(|e| e.0 == raw) {
+            let prev_before = items[idx].2;
+            if prev_before == after {
+                items.remove(idx);
+            } else {
+                items[idx].3 = after;
+            }
+        } else {
+            items.push((raw, tex, before, after));
+        }
+    }
+
+    #[derive(Default)]
+    struct Pending {
+        list_ptr: usize,
+        depth: u32,
+        items: Vec<(usize, &'static ID3D12Resource, u32, u32)>,
+        host: Vec<D3D12_RESOURCE_BARRIER>,
+    }
+
+    thread_local! {
+        static BATCH: RefCell<Pending> = RefCell::new(Pending::default());
+    }
+
+    pub(crate) struct Guard<'a> {
+        list: &'a HostList,
+        active: bool,
+    }
+
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            if !self.active {
+                return;
+            }
+            let ptr = std::ptr::from_ref(self.list) as usize;
+            let flush_now = BATCH.with(|cell| {
+                let mut b = cell.borrow_mut();
+                if b.list_ptr == ptr && b.depth > 0 {
+                    b.depth -= 1;
+                    b.depth == 0
+                } else {
+                    false
+                }
+            });
+            if flush_now {
+                flush(self.list);
+                BATCH.with(|cell| {
+                    let mut b = cell.borrow_mut();
+                    if b.list_ptr == ptr && b.depth == 0 {
+                        b.list_ptr = 0;
+                    }
+                });
+            }
+        }
+    }
+
+    pub(crate) fn begin(list: &HostList) -> Guard<'_> {
+        let ptr = std::ptr::from_ref(list) as usize;
+        let active = BATCH.with(|cell| {
+            let mut b = cell.borrow_mut();
+            if b.depth == 0 {
+                b.list_ptr = ptr;
+                b.depth = 1;
+                true
+            } else if b.list_ptr == ptr {
+                b.depth += 1;
+                true
+            } else {
+                false
+            }
+        });
+        Guard { list, active }
+    }
+
+    pub(crate) fn push(list: &HostList, texture: &'static ID3D12Resource, before: u32, after: u32) -> bool {
+        let ptr = std::ptr::from_ref(list) as usize;
+        let raw = texture.as_raw() as usize;
+        BATCH.with(|cell| {
+            let mut b = cell.borrow_mut();
+            if b.list_ptr == ptr && b.depth > 0 {
+                coalesce(&mut b.items, raw, texture, before, after);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    pub(crate) fn flush(list: &HostList) {
+        let ptr = std::ptr::from_ref(list) as usize;
+        BATCH.with(|cell| {
+            let mut b = cell.borrow_mut();
+            if b.list_ptr != ptr || b.items.is_empty() {
+                return;
+            }
+            let Pending { items, host, .. } = &mut *b;
+            host.clear();
+            host.extend(items.drain(..).map(|(_, tex, before, after)| {
+                crate::host::transition(tex, State(before as i32), State(after as i32))
+            }));
+            // SAFETY: open list and live host textures kept alive in `list.states`.
+            unsafe { crate::barstat::rb(&list.list, host) };
+            host.clear();
+        });
+    }
+}
+
+/// Opens a nested RAII transition batch on `list`: adjacent `ensure_state` and
+/// `HostList::settle` calls coalesce into one `ResourceBarrier` call on drop.
+#[cfg(windows)]
+pub(crate) fn transition_batch(list: &crate::host::HostList) -> transition_batch::Guard<'_> {
+    transition_batch::begin(list)
+}
+
+/// Enqueues a texture transition into the active thread-local batch for `list`
+/// (returns `false` if no batch is open for `list`).
+#[cfg(windows)]
+pub(crate) fn push_transition_batch(
+    list: &crate::host::HostList,
+    texture: &'static windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    before: u32,
+    after: u32,
+) -> bool {
+    transition_batch::push(list, texture, before, after)
+}
+
+/// Flushes any queued texture transitions for `list` immediately.
+#[cfg(windows)]
+pub(crate) fn flush_transition_batch(list: &crate::host::HostList) {
+    transition_batch::flush(list);
+}
+
 /// Moves a title texture's host copy to `state` in the list, if needed.
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
     if let Some((texture, before)) = list.transition(resource, state) {
         let state = crate::host::legal_state(texture, state);
-        let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
-        // SAFETY: an open list and a live texture.
-        unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+        if !transition_batch::push(list, texture, before, state) {
+            let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
+            // SAFETY: an open list and a live texture.
+            unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+        }
     }
     list.flush_activations();
 }
@@ -4070,6 +4225,50 @@ mod bar_scratch {
     }
 }
 
+/// Masks a sync bitfield for `D3D12_BARRIER_ACCESS_UNORDERED_ACCESS`: keeps
+/// only valid UAV-capable stages (shading, clear UAV, raytracing) and falls
+/// back conservatively to `D3D12_BARRIER_SYNC_ALL` if the title named another
+/// stage (such as `COPY` or `RENDER_TARGET`) or an empty mask.
+#[cfg(windows)]
+fn uav_safe_sync(sync: u32) -> u32 {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let clean = sync & !0x8000_0000;
+    let allowed = (D3D12_BARRIER_SYNC_ALL_SHADING.0
+        | D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+        | D3D12_BARRIER_SYNC_PIXEL_SHADING.0
+        | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+        | D3D12_BARRIER_SYNC_RAYTRACING.0
+        | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0) as u32;
+    if clean != 0 && (clean & !allowed) == 0 {
+        clean
+    } else {
+        D3D12_BARRIER_SYNC_ALL.0 as u32
+    }
+}
+
+#[cfg(windows)]
+fn push_global_barrier(
+    globals: &mut Vec<windows::Win32::Graphics::Direct3D12::D3D12_GLOBAL_BARRIER>,
+    sync_before: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC,
+    sync_after: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC,
+    access_before: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_ACCESS,
+    access_after: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_ACCESS,
+) {
+    if !globals.iter().any(|b| {
+        b.SyncBefore == sync_before
+            && b.SyncAfter == sync_after
+            && b.AccessBefore == access_before
+            && b.AccessAfter == access_after
+    }) {
+        globals.push(windows::Win32::Graphics::Direct3D12::D3D12_GLOBAL_BARRIER {
+            SyncBefore: sync_before,
+            SyncAfter: sync_after,
+            AccessBefore: access_before,
+            AccessAfter: access_after,
+        });
+    }
+}
+
 /// Replays compact narrowed enhanced barriers on `this`.
 #[cfg(windows)]
 pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *const CompactBarrier) {
@@ -4092,32 +4291,46 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         match b.kind {
             0 => {
                 if enhanced {
-                    g.globals.push(D3D12_GLOBAL_BARRIER {
-                        SyncBefore: D3D12_BARRIER_SYNC(b.sync_before as i32),
-                        SyncAfter: D3D12_BARRIER_SYNC(b.sync_after as i32),
-                        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-                        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-                    });
+                    push_global_barrier(
+                        &mut g.globals,
+                        D3D12_BARRIER_SYNC(b.sync_before as i32),
+                        D3D12_BARRIER_SYNC(b.sync_after as i32),
+                        D3D12_BARRIER_ACCESS_COMMON,
+                        D3D12_BARRIER_ACCESS_COMMON,
+                    );
                 } else {
                     need_global_uav = true;
                 }
             }
             1 => {
-                if crate::resource::is_aliased(b.resource) {
-                    if enhanced {
-                        let sb = D3D12_BARRIER_SYNC(b.sync_before as i32);
-                        let sa = D3D12_BARRIER_SYNC(b.sync_after as i32);
-                        if !g.globals.iter().any(|b| b.SyncBefore == sb && b.SyncAfter == sa) {
-                            g.globals.push(D3D12_GLOBAL_BARRIER {
-                                SyncBefore: sb,
-                                SyncAfter: sa,
-                                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-                                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-                            });
-                        }
+                if enhanced {
+                    // Per D3D12EnhancedBarriers.md ("Interop with legacy ResourceBarrier"),
+                    // host textures tracked via legacy `ResourceBarrier` cannot be named
+                    // directly in `D3D12_TEXTURE_BARRIER` without transitioning through
+                    // COMMON. Emit a stage-scoped `D3D12_GLOBAL_BARRIER` with validated
+                    // `SyncBefore`/`SyncAfter` and `ACCESS_UNORDERED_ACCESS` (or `COMMON`
+                    // for aliased textures) inside the single `list7.Barrier()` call.
+                    if crate::resource::is_aliased(b.resource) {
+                        push_global_barrier(
+                            &mut g.globals,
+                            D3D12_BARRIER_SYNC(b.sync_before as i32),
+                            D3D12_BARRIER_SYNC(b.sync_after as i32),
+                            D3D12_BARRIER_ACCESS_COMMON,
+                            D3D12_BARRIER_ACCESS_COMMON,
+                        );
                     } else {
-                        need_global_uav = true;
+                        push_global_barrier(
+                            &mut g.globals,
+                            D3D12_BARRIER_SYNC(uav_safe_sync(b.sync_before) as i32),
+                            D3D12_BARRIER_SYNC(uav_safe_sync(b.sync_after) as i32),
+                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        );
                     }
+                    continue;
+                }
+                if crate::resource::is_aliased(b.resource) {
+                    need_global_uav = true;
                     continue;
                 }
                 let target = crate::resource::twin_resource(b.resource)
@@ -5353,6 +5566,47 @@ mod bar_scratch_tests {
         assert!(g.buffers.is_empty() && g.globals.is_empty() && g.uavs.is_empty());
         g.buffers.push(buffer_barrier());
         g.clear();
+    }
+
+    #[test]
+    fn uav_safe_sync_scopes_valid_stages_and_coalesces_transition_batch() {
+        use super::{push_global_barrier, transition_batch, uav_safe_sync};
+        assert_eq!(uav_safe_sync(D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32), D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32);
+        assert_eq!(uav_safe_sync(D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32), D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32);
+        assert_eq!(uav_safe_sync(D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32), D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32);
+        assert_eq!(
+            uav_safe_sync(D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32),
+            D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32
+        );
+        let cs_ps = (D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_PIXEL_SHADING.0) as u32;
+        assert_eq!(uav_safe_sync(cs_ps | 0x8000_0000), cs_ps);
+        assert_eq!(uav_safe_sync(D3D12_BARRIER_SYNC_COPY.0 as u32), D3D12_BARRIER_SYNC_ALL.0 as u32);
+        assert_eq!(uav_safe_sync(D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32), D3D12_BARRIER_SYNC_ALL.0 as u32);
+        assert_eq!(uav_safe_sync(0), D3D12_BARRIER_SYNC_ALL.0 as u32);
+
+        let mut globals = Vec::new();
+        push_global_barrier(
+            &mut globals,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_SYNC_PIXEL_SHADING,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        );
+        push_global_barrier(
+            &mut globals,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_SYNC_PIXEL_SHADING,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        );
+        assert_eq!(globals.len(), 1);
+
+        let mut items = Vec::new();
+        transition_batch::coalesce(&mut items, 1, 10u32, 0x4, 0x80);
+        transition_batch::coalesce(&mut items, 1, 10u32, 0x80, 0xC0);
+        assert_eq!(items, vec![(1, 10u32, 0x4, 0xC0)]);
+        transition_batch::coalesce(&mut items, 1, 10u32, 0xC0, 0x4);
+        assert!(items.is_empty());
     }
 }
 

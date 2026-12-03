@@ -41,7 +41,7 @@
 //! the same compile window are still counted, which errs towards a dearer
 //! compile, the safe side.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -243,6 +243,14 @@ impl Drop for Permit {
     }
 }
 
+/// Threads currently waiting in [`begin`] for memory admission.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether at least one driver compile is waiting for memory admission.
+pub(crate) fn waiting_for_memory() -> bool {
+    WAITING.load(Ordering::Relaxed) > 0
+}
+
 /// Asks to start a driver compile of the program `name` (its hash). `None`:
 /// not now, for the PC's memory (the maker is told through `crate::memguard`
 /// and makes the pipeline again later). `Some`: go ahead, and hold the
@@ -290,6 +298,14 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
         waited = true;
         // Woken when a compile ends; looked at again after a short while in
         // any case (other programs on the PC come and go).
+        struct WaitingGuard;
+        impl Drop for WaitingGuard {
+            fn drop(&mut self) {
+                WAITING.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        WAITING.fetch_add(1, Ordering::Relaxed);
+        let _waiting = WaitingGuard;
         state = g.changed.wait_timeout(state, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }

@@ -668,6 +668,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     }
     card_writes(list, placed, to, None);
     crate::list::ensure_state(list, placed, COPY_DEST);
+    crate::list::flush_transition_batch(list);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -1376,8 +1377,11 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
     let Some(buffer) = host.uav_buffer(at.max(512)) else { return false };
     crate::cardledger::retag(&buffer, crate::cardledger::Kind::Scratch);
     list.keep(&buffer);
-    crate::list::ensure_state(list, source, COPY_SOURCE);
-    crate::list::ensure_state(list, view, COPY_DEST);
+    {
+        let _batch = crate::list::transition_batch(list);
+        crate::list::ensure_state(list, source, COPY_SOURCE);
+        crate::list::ensure_state(list, view, COPY_DEST);
+    }
     let location = |r: &ID3D12Resource, kind: D3D12_TEXTURE_COPY_TYPE, any: D3D12_TEXTURE_COPY_LOCATION_0| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(r) },
@@ -2141,6 +2145,7 @@ fn record_upload(
         unsafe { crate::barstat::rb(&list.list, &[aliasing]) };
     }
     crate::list::ensure_state(list, resource, COPY_DEST);
+    crate::list::flush_transition_batch(list);
     let guarded = guard_upload(list, resource);
     // The staging/plane upload buffer lives until the list is reset.
     for (i, footprint) in staging.footprints.iter().enumerate() {
@@ -2539,6 +2544,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
     {
         const COPY_DEST: u32 = 0x400;
         crate::list::ensure_state(list, resource, COPY_DEST);
+        crate::list::flush_transition_batch(list);
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
         for level in (0..u32::from(d.MipLevels).min(32)).filter(|&level| fresh & (1u32 << level) != 0) {

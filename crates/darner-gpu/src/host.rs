@@ -610,6 +610,10 @@ fn prioritise(device: &ID3D12Device, object: &impl Interface) {
 /// priority is its pieces', and nothing the title fills
 /// lives in these heaps. Failures change nothing and are not errors.
 pub(crate) fn prioritise_target_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
+    if residency_high() {
+        hot(device, heap);
+        return;
+    }
     static GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if !residency_priority_on() {
         return;
@@ -659,45 +663,145 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     made
 }
 
-/// Whether memory of the card that shaders use every frame is made with the
-/// highest residency priority (`DARNER_RESIDENCY_HIGH=1`; off by default):
-/// card buffers (card sides of title buffers and windows, hash buffers) and
-/// render targets, depth, and unordered-access textures and their twins.
-/// Plain textures keep the normal priority. When the card's budget runs short
-/// the system moves memory into the PC's, and with this it moves plain
-/// textures first. Same-settings runs step once into frames 40% slower at
-/// 167-240 s and stay there, the card busy at low power, as if something it
-/// reads every frame went to the PC's memory.
-fn residency_high() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_RESIDENCY_HIGH").is_some_and(|v| v == "1"))
+/// Budget threshold (4,500 MiB) below which an adapter is treated as a 4 GB
+/// discrete card (e.g. RTX 3050 Laptop 4 GB: ~3,367 MiB raw / ~2,855 MiB
+/// planned DXGI budget; 6 GB cards sit above 4,600 MiB).
+const SMALL_CARD_4GB_BUDGET: u64 = 4500 << 20;
+
+/// Whether `budget` (bytes) corresponds to a 4 GB-class discrete GPU.
+pub(crate) fn small_card_4gb(budget: u64) -> bool {
+    budget > 0 && budget < SMALL_CARD_4GB_BUDGET
 }
 
-/// Gives new card memory shaders use every frame the highest residency
-/// priority, with [`residency_high`].
-pub(crate) fn hot(device: &ID3D12Device, object: &impl Interface) {
-    if !residency_high() {
-        return;
+/// Whether the active host adapter is a 4 GB-class discrete GPU.
+pub(crate) fn small_card_4gb_now() -> bool {
+    host_made()
+        .and_then(|h| h.video_memory())
+        .is_some_and(|[budget, ..]| small_card_4gb(budget))
+}
+
+/// Pure policy for tiered `ID3D12Device1::SetResidencyPriority`
+/// (`DARNER_RESIDENCY_HIGH`): explicit `"1"` enables, `"0"` disables, and
+/// unset defaults ON on 4 GB cards (so WDDM never evicts active RTs or hot
+/// GDDR6 buffers under FSR 3 FG pressure) while staying opt-in on >= 6 GB
+/// cards (respecting the 8 GB / 16 GB RAM host-paging safety note above).
+fn residency_high_enabled(explicit: Option<&str>, small_4gb: bool) -> bool {
+    match explicit.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => small_4gb,
     }
-    let (Ok(device), Ok(object)) = (device.cast::<ID3D12Device1>(), object.cast::<ID3D12Pageable>()) else {
-        return;
+}
+
+/// Whether tiered `ID3D12Device1::SetResidencyPriority` is active:
+/// - `MAXIMUM` (with graceful fallback to `HIGH` if WDDM refuses): committed
+///   render targets, depth-stencil, UAV textures, depth twins, and aliased RT heaps.
+/// - `HIGH`: GDDR6 card buffers (`mapped_card_buffer`, `uav_buffer_now`).
+/// - `LOW`: streaming texture pool `ID3D12Heap`s (`pool::card_block`).
+fn residency_high() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let small = small_card_4gb_now();
+        let on = residency_high_enabled(std::env::var("DARNER_RESIDENCY_HIGH").ok().as_deref(), small);
+        if on {
+            tracing::info!(
+                small_card_4gb = small,
+                "tiered residency priority active (DARNER_RESIDENCY_HIGH=0 disables): MAXIMUM RTs/DSVs/UAVs/alias heaps, HIGH card buffers, LOW texture pool heaps"
+            );
+        }
+        on
+    })
+}
+
+/// Residency priority tier for [`set_residency_priority`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResidencyTier {
+    /// GPU-written render targets, depth-stencil, UAV textures, aliased RT heaps.
+    Maximum,
+    /// GDDR6 card buffers (above streaming textures, below GPU-written RTs/DSVs).
+    High,
+    /// Streaming texture pool heaps (demoted first if WDDM must page).
+    Low,
+}
+
+/// Applies tiered `ID3D12Device1::SetResidencyPriority` to a live heap or
+/// committed resource. Returns `true` if applied cleanly (or disabled).
+pub(crate) fn set_residency_priority(device: &ID3D12Device, object: &impl Interface, tier: ResidencyTier) -> bool {
+    if !residency_high() {
+        return true;
+    }
+    let (Ok(device1), Ok(pageable)) = (device.cast::<ID3D12Device1>(), object.cast::<ID3D12Pageable>()) else {
+        return false;
     };
-    // SAFETY: a live heap or resource of the device's, one object and one priority.
-    let set = unsafe { device.SetResidencyPriority(1, &Some(object), &D3D12_RESIDENCY_PRIORITY_MAXIMUM) };
+    let arg = [Some(pageable)];
+    let (ok, fell_back) = match tier {
+        ResidencyTier::Maximum => {
+            // SAFETY: one live pageable object owned by `device1` and one priority.
+            let primary = unsafe { device1.SetResidencyPriority(1, arg.as_ptr(), &D3D12_RESIDENCY_PRIORITY_MAXIMUM) };
+            if primary.is_ok() {
+                (true, false)
+            } else {
+                // SAFETY: graceful fallback to HIGH if WDDM refuses MAXIMUM.
+                let fb = unsafe { device1.SetResidencyPriority(1, arg.as_ptr(), &D3D12_RESIDENCY_PRIORITY_HIGH) };
+                (fb.is_ok(), fb.is_ok())
+            }
+        }
+        ResidencyTier::High => {
+            // SAFETY: one live pageable object owned by `device1` and one priority.
+            (unsafe { device1.SetResidencyPriority(1, arg.as_ptr(), &D3D12_RESIDENCY_PRIORITY_HIGH) }.is_ok(), false)
+        }
+        ResidencyTier::Low => {
+            // SAFETY: one live heap owned by `device1` and one priority.
+            (unsafe { device1.SetResidencyPriority(1, arg.as_ptr(), &D3D12_RESIDENCY_PRIORITY_LOW) }.is_ok(), false)
+        }
+    };
     let n = HOT[0].fetch_add(1, Ordering::Relaxed) + 1;
-    if set.is_err() {
+    if !ok {
         HOT[1].fetch_add(1, Ordering::Relaxed);
+    } else {
+        if fell_back {
+            HOT[2].fetch_add(1, Ordering::Relaxed);
+        }
+        match tier {
+            ResidencyTier::Maximum => HOT[3].fetch_add(1, Ordering::Relaxed),
+            ResidencyTier::High => HOT[4].fetch_add(1, Ordering::Relaxed),
+            ResidencyTier::Low => HOT[5].fetch_add(1, Ordering::Relaxed),
+        };
     }
     if n == 1 || n.is_multiple_of(1000) {
         tracing::info!(
-            "card memory shaders use every frame kept on the card before textures (DARNER_RESIDENCY_HIGH), since the start: {n} allocations, {} refused",
-            HOT[1].load(Ordering::Relaxed)
+            total = n,
+            refused = HOT[1].load(Ordering::Relaxed),
+            max_fallback_high = HOT[2].load(Ordering::Relaxed),
+            max_ok = HOT[3].load(Ordering::Relaxed),
+            high_ok = HOT[4].load(Ordering::Relaxed),
+            low_ok = HOT[5].load(Ordering::Relaxed),
+            "tiered residency priority (DARNER_RESIDENCY_HIGH) since the start"
         );
     }
+    ok
 }
 
-/// Allocations [`hot`] gave the highest priority, and those the system refused.
-static HOT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Gives committed RTs, depth-stencil, UAV textures, and aliased RT heaps
+/// `MAXIMUM` residency priority (with graceful fallback to `HIGH`).
+pub(crate) fn hot(device: &ID3D12Device, object: &impl Interface) {
+    let _ = set_residency_priority(device, object, ResidencyTier::Maximum);
+}
+
+/// Gives GDDR6 card buffers `HIGH` residency priority (above streaming
+/// textures, below GPU-written render targets/depth/UAVs).
+pub(crate) fn hot_buffer(device: &ID3D12Device, object: &impl Interface) {
+    let _ = set_residency_priority(device, object, ResidencyTier::High);
+}
+
+/// Gives streaming texture pool `ID3D12Heap`s `LOW` residency priority so WDDM
+/// demotes cold texture blocks first under 4 GB VRAM pressure.
+pub(crate) fn cold_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
+    let _ = set_residency_priority(device, heap, ResidencyTier::Low);
+}
+
+/// Counters for [`set_residency_priority`]: `[total, refused, max_fallback_to_high, max_ok, high_ok, low_ok]`.
+static HOT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 /// Whether new memory is only asked to be made resident where it is made
 /// (`DARNER_RESIDENT_LATER=1`; off by default), with
 /// `EnqueueMakeResident`: the system pages it in while we go on and signals
@@ -1868,6 +1972,23 @@ mod planned_budget_tests {
         assert_eq!(planned_budget(5116 * MB, None, 0), 5116 * MB);
         assert_eq!(planned_budget(2300 * MB, None, 512 * MB), 2048 * MB);
         assert_eq!(planned_budget(1500 * MB, None, 512 * MB), 1500 * MB);
+    }
+
+    #[test]
+    fn small_card_4gb_and_tiered_residency_policy() {
+        use super::{residency_high_enabled, small_card_4gb};
+        assert!(!small_card_4gb(0));
+        assert!(small_card_4gb(2855 * MB));
+        assert!(small_card_4gb(3367 * MB));
+        assert!(!small_card_4gb(4604 * MB));
+        assert!(!small_card_4gb(5116 * MB));
+        assert!(!small_card_4gb(7680 * MB));
+        // Unset defaults ON for 4 GB cards, OFF for >= 6 GB cards; explicit wins.
+        assert!(residency_high_enabled(None, true));
+        assert!(!residency_high_enabled(None, false));
+        assert!(residency_high_enabled(Some("1"), false));
+        assert!(!residency_high_enabled(Some("0"), true));
+        assert!(!residency_high_enabled(Some(" 0 "), true));
     }
 }
 
@@ -13418,6 +13539,7 @@ impl HostList {
                     // resolved into these tiles by them.
                     self.activations.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), touch.init || touch.kept));
                 } else {
+                    crate::list::flush_transition_batch(self);
                     let barrier = crate::alias_rt::aliasing_barrier(texture);
                     // SAFETY: open command list and live aliased reserved texture.
                     unsafe { self.list.ResourceBarrier(&[barrier]) };
@@ -13496,6 +13618,7 @@ impl HostList {
             }
             std::mem::take(&mut *pending)
         };
+        crate::list::flush_transition_batch(self);
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let now: Vec<u32> = pending
             .iter()
@@ -13532,6 +13655,11 @@ impl HostList {
         };
         drop(states);
         if let Some(before) = before {
+            // SAFETY: `copy` is kept alive in `self.states` for the duration of the command list.
+            let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
+            if crate::list::push_transition_batch(self, texture, before, wanted) {
+                return;
+            }
             let barrier = transition(
                 &copy.texture,
                 D3D12_RESOURCE_STATES(before as i32),
@@ -13639,9 +13767,13 @@ impl HostList {
         const DEPTH_WRITE: u32 = 0x10;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let Some(plane) = &twin.plane else { return };
-        self.settle(depth, DEPTH_WRITE);
+        {
+            let _batch = crate::list::transition_batch(self);
+            self.settle(depth, DEPTH_WRITE);
+            self.settle(plane, PIXEL_SHADER_RESOURCE);
+            crate::list::flush_transition_batch(self);
+        }
         self.alias_use_now(depth, DEPTH_WRITE);
-        self.settle(plane, PIXEL_SHADER_RESOURCE);
         record_plane_pass(&self.list, &depth.texture, &plane.texture, &twin.plane_views);
         self.settle(plane, UNORDERED_ACCESS);
     }
@@ -13663,8 +13795,12 @@ impl HostList {
         } else {
             (&twin.colour, depth)
         };
-        self.settle(from, COPY_SOURCE);
-        self.settle(to, COPY_DEST);
+        {
+            let _batch = crate::list::transition_batch(self);
+            self.settle(from, COPY_SOURCE);
+            self.settle(to, COPY_DEST);
+            crate::list::flush_transition_batch(self);
+        }
         // An aliased depth texture: the copy is a use of it here, in GPU
         // order (`crate::alias_rt::depth_twins`).
         self.alias_use_now(depth, if colour { COPY_SOURCE } else { COPY_DEST });
@@ -18809,7 +18945,7 @@ impl Meter {
         present: u64,
         call_us: Option<u64>,
     ) {
-        crate::pipeline::presented();
+        crate::pipeline::presented(crate::draw::drawn());
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "darner_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -21042,7 +21178,7 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     buffer_resident(&self.device, b)?;
-                    hot(&self.device, b);
+                    hot_buffer(&self.device, b);
                     buffer_mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
@@ -21129,7 +21265,7 @@ impl Host {
         if made.is_ok()
             && let Some(b) = &buffer
         {
-            hot(&self.device, b);
+            hot_buffer(&self.device, b);
         }
         match made {
             Ok(()) => {

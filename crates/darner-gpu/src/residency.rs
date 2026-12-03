@@ -30,12 +30,15 @@ pub(crate) fn memory_status() -> Option<MEMORYSTATUSEX> {
 }
 
 /// What is left to commit, as the layer's decisions count it: what is left
-/// under the system's commit limit now, plus what its pagefiles may still
-/// grow by ([`commit_growth`]). The memory guard (`crate::memguard`) counts
-/// the same.
+/// under the system's commit limit now, plus what its active pagefiles may
+/// still grow by ([`commit_growth`]). The memory guard (`crate::memguard`)
+/// counts the same.
 pub(crate) fn available_commit(status: &MEMORYSTATUSEX) -> u64 {
     status.ullAvailPageFile.saturating_add(commit_growth(status))
 }
+
+/// Minimum free disk space left untouched on each active pagefile volume.
+const PAGEFILE_DISK_RESERVE: u64 = 8 * GIB;
 
 /// How much more the system's commit limit can grow: Windows grows a
 /// system-managed pagefile (the default) when commit reaches the limit, up to
@@ -46,9 +49,11 @@ pub(crate) fn available_commit(status: &MEMORYSTATUSEX) -> u64 {
 /// pagefile that Windows grew to 13 GB in the same run), and then held
 /// texture uploads to 16 MB a frame (textures late) and swept
 /// every 1.5 s (stutter). What a pagefile can still grow by is also held to
-/// the free space of its volume, less 8 GB. Read from `HKLM\SYSTEM\
-/// CurrentControlSet\Control\Session Manager\Memory Management\PagingFiles`;
-/// the free space is looked at again every 5 s.
+/// the free space of its volume, less 8 GB. Registry entries from `HKLM\SYSTEM\
+/// CurrentControlSet\Control\Session Manager\Memory Management\PagingFiles` are
+/// cross-checked against currently mounted active pagefiles (`K32EnumPageFilesW`)
+/// so stale or unmounted registry entries (such as an inactive `E:\pagefile.sys`)
+/// are never credited; the free space is looked at again every 5 s.
 /// `DARNER_COMMIT_GROWTH=0`: the limit of the moment alone, as before.
 fn commit_growth(status: &MEMORYSTATUSEX) -> u64 {
     static OFF: OnceLock<bool> = OnceLock::new();
@@ -57,7 +62,7 @@ fn commit_growth(status: &MEMORYSTATUSEX) -> u64 {
     }
     static FILES: OnceLock<Vec<Pagefile>> = OnceLock::new();
     let files = FILES.get_or_init(|| {
-        let files = pagefiles();
+        let (files, ignored) = pagefiles();
         let said: Vec<String> = files
             .iter()
             .map(|f| match f.max_mb {
@@ -67,8 +72,9 @@ fn commit_growth(status: &MEMORYSTATUSEX) -> u64 {
             .collect();
         tracing::info!(
             pagefiles = ?said,
+            ignored_inactive = ?ignored,
             commit_limit_mib = status.ullTotalPageFile >> 20,
-            "pagefiles: commit can grow beyond the limit of the moment (DARNER_COMMIT_GROWTH=0: not counted)"
+            "pagefiles: active commit growth verified (DARNER_COMMIT_GROWTH=0: not counted)"
         );
         files
     });
@@ -80,37 +86,198 @@ fn commit_growth(status: &MEMORYSTATUSEX) -> u64 {
     let now = crate::host::coarse_ms();
     let next = NEXT.load(Ordering::Relaxed);
     if now >= next && NEXT.compare_exchange(next, now.saturating_add(5000), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-        // The pagefiles' size now: the commit limit less the RAM (near enough).
-        let size_now = status.ullTotalPageFile.saturating_sub(status.ullTotalPhys);
-        let mut most = 0u64;
-        let mut room = 0u64;
-        let mut roots: Vec<&str> = Vec::new();
-        for file in files {
-            let Some((total, free)) = volume_space(&file.root) else { continue };
-            most += match file.max_mb {
-                Some(mb) => mb * MIB,
-                None => (3 * status.ullTotalPhys).max(4 * GIB).min(total / 8),
-            };
-            if !roots.contains(&file.root.as_str()) {
-                roots.push(&file.root);
-                room += free.saturating_sub(8 * GIB);
-            }
-        }
-        GROWTH.store(most.saturating_sub(size_now).min(room), Ordering::Relaxed);
+        let growth = compute_commit_growth(files, status.ullTotalPhys, status.ullTotalPageFile, volume_space);
+        GROWTH.store(growth, Ordering::Relaxed);
     }
     GROWTH.load(Ordering::Relaxed)
 }
 
+/// Pure growth calculation over verified active pagefiles, capped conservatively
+/// by actual free disk space on each active volume minus [`PAGEFILE_DISK_RESERVE`].
+fn compute_commit_growth(
+    files: &[Pagefile],
+    total_phys: u64,
+    total_pagefile: u64,
+    space: impl Fn(&str) -> Option<(u64, u64)>,
+) -> u64 {
+    if files.is_empty() {
+        return 0;
+    }
+    // The pagefiles' size now: the commit limit less the RAM (near enough).
+    let size_now = total_pagefile.saturating_sub(total_phys);
+    let mut most = 0u64;
+    let mut room = 0u64;
+    let mut roots: Vec<&str> = Vec::new();
+    for file in files {
+        let Some((total, free)) = space(&file.root) else { continue };
+        most = most.saturating_add(match file.max_mb {
+            Some(mb) => mb.saturating_mul(MIB),
+            None => total_phys.saturating_mul(3).max(4 * GIB).min(total / 8),
+        });
+        if !roots.contains(&file.root.as_str()) {
+            roots.push(&file.root);
+            room = room.saturating_add(free.saturating_sub(PAGEFILE_DISK_RESERVE));
+        }
+    }
+    most.saturating_sub(size_now).min(room)
+}
+
 /// A pagefile of the system's: its volume (`C:\`) and its largest size in MB
 /// (`None`: system-managed).
+#[derive(Debug, PartialEq, Eq)]
 struct Pagefile {
     root: String,
     max_mb: Option<u64>,
 }
 
-/// The system's pagefiles, from the registry (empty if it cannot be read).
-fn pagefiles() -> Vec<Pagefile> {
+/// Maps DOS drive roots (`C:\`) to their NT device names (`\Device\HarddiskVolume3`).
+fn dos_device_drives() -> Vec<(String, String)> {
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+    let mut map = Vec::new();
+    let mut buf = vec![0u16; 512];
+    for letter in b'A'..=b'Z' {
+        let name = [u16::from(letter), u16::from(b':'), 0];
+        // SAFETY: `name` is NUL-terminated and `buf` holds `buf.len()` UTF-16 code units.
+        let n = unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        if n > 0 {
+            let end = buf[..(n as usize).min(buf.len())]
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or((n as usize).min(buf.len()));
+            let device = String::from_utf16_lossy(&buf[..end]);
+            if !device.is_empty() {
+                map.push((device, format!(r"{}:\", letter as char)));
+            }
+        }
+    }
+    map
+}
+
+/// Resolves an active pagefile path returned by `K32EnumPageFilesW` (such as
+/// `\??\C:\pagefile.sys`, `C:\pagefile.sys`, or `\Device\HarddiskVolume3\pagefile.sys`)
+/// to its uppercase drive root (`C:\`).
+fn resolve_active_root(path: &str, device_map: &[(String, String)]) -> Option<String> {
+    let trimmed = path.trim();
+    if let Some(rest) = trimmed.strip_prefix(r"\??\") {
+        let drive = rest.get(..2).filter(|d| d.ends_with(':') && d.as_bytes()[0].is_ascii_alphabetic())?;
+        return Some(format!(r"{}\", drive.to_ascii_uppercase()));
+    }
+    if let Some(drive) = trimmed.get(..2).filter(|d| d.ends_with(':') && d.as_bytes()[0].is_ascii_alphabetic()) {
+        return Some(format!(r"{}\", drive.to_ascii_uppercase()));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for (device, root) in device_map {
+        let dev_lower = device.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix(&dev_lower)
+            && (rest.is_empty() || rest.starts_with('\\'))
+        {
+            return Some(root.to_ascii_uppercase());
+        }
+    }
+    None
+}
+
+/// Queries the kernel for currently mounted active pagefile drive roots via
+/// `K32EnumPageFilesW`. Never reads the registry; returns empty on failure.
+fn active_pagefile_roots() -> Vec<String> {
+    use windows_sys::Win32::System::ProcessStatus::{ENUM_PAGE_FILE_INFORMATION, K32EnumPageFilesW};
+    unsafe extern "system" fn collect(
+        ctx: *mut core::ffi::c_void,
+        _info: *mut ENUM_PAGE_FILE_INFORMATION,
+        filename: windows_sys::core::PCWSTR,
+    ) -> windows_sys::core::BOOL {
+        if ctx.is_null() || filename.is_null() {
+            return 1;
+        }
+        // SAFETY: `ctx` points to our local `Vec<String>` for the duration of `K32EnumPageFilesW`.
+        let out = unsafe { &mut *ctx.cast::<Vec<String>>() };
+        let mut len = 0usize;
+        // SAFETY: `filename` is a NUL-terminated UTF-16 string supplied by Windows.
+        while len < 4096 && unsafe { *filename.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: `filename[..len]` is valid UTF-16.
+        let slice = unsafe { std::slice::from_raw_parts(filename, len) };
+        out.push(String::from_utf16_lossy(slice));
+        1
+    }
+
+    let mut raw_paths: Vec<String> = Vec::new();
+    // SAFETY: `raw_paths` stays alive and pinned on the stack for the whole call.
+    let ok = unsafe { K32EnumPageFilesW(Some(collect), (&raw mut raw_paths).cast()) };
+    if ok == 0 || raw_paths.is_empty() {
+        return Vec::new();
+    }
+    let device_map = dos_device_drives();
+    let mut roots = Vec::new();
+    for raw in &raw_paths {
+        if let Some(root) = resolve_active_root(raw, &device_map)
+            && !roots.contains(&root)
+        {
+            roots.push(root);
+        }
+    }
+    roots
+}
+
+/// Cross-checks registry `PagingFiles` entries against active mounted pagefile
+/// roots. Entries whose volume has no active pagefile are rejected and returned
+/// in the second vector for logging. Fail-closed: if `active_roots` is empty,
+/// no pagefile is credited.
+fn filter_active_pagefiles(
+    registry_entries: &[&str],
+    active_roots: &[String],
+    system_drive: &str,
+) -> (Vec<Pagefile>, Vec<String>) {
+    if active_roots.is_empty() {
+        let ignored = registry_entries
+            .iter()
+            .filter_map(|e| parse_pagefile(e, system_drive))
+            .map(|f| match f.max_mb {
+                Some(mb) => format!("{} up to {mb} MB", f.root),
+                None => format!("{} system-managed", f.root),
+            })
+            .collect();
+        return (Vec::new(), ignored);
+    }
+    let active_upper: Vec<String> = active_roots.iter().map(|r| r.to_ascii_uppercase()).collect();
+    let mut auto_managed = false;
+    let mut active = Vec::new();
+    let mut ignored = Vec::new();
+    for &entry in registry_entries {
+        if entry.trim_start().starts_with("?:") {
+            auto_managed = true;
+        }
+        let Some(parsed) = parse_pagefile(entry, system_drive) else { continue };
+        if active_upper.iter().any(|r| r == &parsed.root) {
+            if !active.iter().any(|f: &Pagefile| f.root == parsed.root) {
+                active.push(parsed);
+            }
+        } else {
+            ignored.push(match parsed.max_mb {
+                Some(mb) => format!("{} up to {mb} MB", parsed.root),
+                None => format!("{} system-managed", parsed.root),
+            });
+        }
+    }
+    if auto_managed {
+        for root in &active_upper {
+            if !active.iter().any(|f| &f.root == root) {
+                active.push(Pagefile { root: root.clone(), max_mb: None });
+            }
+        }
+    }
+    (active, ignored)
+}
+
+/// The system's currently active pagefiles, cross-checked against the registry
+/// (`PagingFiles`). Returns `(active, ignored_inactive)`.
+fn pagefiles() -> (Vec<Pagefile>, Vec<String>) {
     use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW};
+    let active_roots = active_pagefile_roots();
+    if active_roots.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let key = wide(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management");
     let value = wide("PagingFiles");
@@ -128,7 +295,7 @@ fn pagefiles() -> Vec<Pagefile> {
         )
     };
     if sized != 0 || bytes == 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let mut buffer = vec![0u16; (bytes as usize).div_ceil(2)];
     // SAFETY: as above; the buffer holds `bytes` bytes.
@@ -144,11 +311,13 @@ fn pagefiles() -> Vec<Pagefile> {
         )
     };
     if read != 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let system_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
     let len = (bytes as usize / 2).min(buffer.len());
-    String::from_utf16_lossy(&buffer[..len]).split('\0').filter_map(|entry| parse_pagefile(entry, &system_drive)).collect()
+    let decoded = String::from_utf16_lossy(&buffer[..len]);
+    let entries: Vec<&str> = decoded.split('\0').filter(|s| !s.is_empty()).collect();
+    filter_active_pagefiles(&entries, &active_roots, &system_drive)
 }
 
 /// One `PagingFiles` entry: `<path> [<initial MB> <max MB>]`. No sizes, or a
@@ -946,6 +1115,58 @@ mod tests {
         let f = parse_pagefile(r"C:\pagefile.sys 16384 49152", "C:").unwrap();
         assert_eq!((f.root.as_str(), f.max_mb), (r"C:\", Some(49152)));
         assert!(parse_pagefile("", "C:").is_none());
+    }
+
+    #[test]
+    fn inactive_registry_pagefiles_are_never_credited_and_growth_respects_disk_reserve() {
+        let device_map = vec![
+            (r"\Device\HarddiskVolume1".to_owned(), r"C:\".to_owned()),
+            (r"\Device\HarddiskVolume10".to_owned(), r"E:\".to_owned()),
+        ];
+        assert_eq!(
+            resolve_active_root(r"\Device\HarddiskVolume1\pagefile.sys", &device_map).as_deref(),
+            Some(r"C:\")
+        );
+        assert_eq!(
+            resolve_active_root(r"\Device\HarddiskVolume10\pagefile.sys", &device_map).as_deref(),
+            Some(r"E:\")
+        );
+        assert_eq!(resolve_active_root(r"\??\C:\pagefile.sys", &device_map).as_deref(), Some(r"C:\"));
+        assert_eq!(resolve_active_root(r"d:\pagefile.sys", &device_map).as_deref(), Some(r"D:\"));
+
+        let entries = [r"c:\pagefile.sys 0 0", r"e:\pagefile.sys 16384 32768"];
+        let (active, ignored) = filter_active_pagefiles(&entries, &[r"C:\".to_owned()], "C:");
+        assert_eq!(active, vec![Pagefile { root: r"C:\".to_owned(), max_mb: None }]);
+        assert_eq!(ignored, vec![r"E:\ up to 32768 MB".to_owned()]);
+
+        let (none_active, all_ignored) = filter_active_pagefiles(&entries, &[], "C:");
+        assert!(none_active.is_empty());
+        assert_eq!(all_ignored.len(), 2);
+
+        let (auto, auto_ignored) = filter_active_pagefiles(&[r"?:\pagefile.sys"], &[r"D:\".to_owned()], "C:");
+        assert_eq!(auto, vec![Pagefile { root: r"D:\".to_owned(), max_mb: None }]);
+        assert_eq!(auto_ignored, vec![r"C:\ system-managed".to_owned()]);
+
+        let phys = 24 * GIB;
+        let total_pf = phys + 10 * GIB;
+        let growth_tight = compute_commit_growth(&active, phys, total_pf, |_| Some((200 * GIB, 12 * GIB)));
+        assert_eq!(growth_tight, 4 * GIB);
+        let growth_full = compute_commit_growth(&active, phys, total_pf, |_| Some((200 * GIB, 6 * GIB)));
+        assert_eq!(growth_full, 0);
+        let growth_ample = compute_commit_growth(&active, phys, total_pf, |_| Some((200 * GIB, 46 * GIB)));
+        assert_eq!(growth_ample, 15 * GIB);
+    }
+
+    #[test]
+    fn live_active_pagefiles_return_valid_drive_roots() {
+        let roots = active_pagefile_roots();
+        for root in &roots {
+            assert!(root.len() == 3 && root.ends_with(r":\"), "unexpected active pagefile root: {root}");
+        }
+        let (active, _ignored) = pagefiles();
+        for pf in &active {
+            assert!(roots.contains(&pf.root), "credited pagefile {} must be active", pf.root);
+        }
     }
 
     #[test]

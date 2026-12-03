@@ -2814,6 +2814,7 @@ impl State {
         }
         // (The layer's own pass, `crate::alias_rt::Via::Layer`.)
         crate::alias_rt::layer(crate::alias_rt::Site::MirrorLight, || {
+            let _batch = crate::list::transition_batch(list);
             crate::list::ensure_state(list, lit as This, RENDER_TARGET);
             // Both shader read states (0xC0), not pixel-only (0x80): graphics
             // root descriptor tables are DATA_STATIC_WHILE_SET_AT_EXECUTE across
@@ -2876,6 +2877,7 @@ impl State {
                 }
             }
         }
+        let _batch = crate::list::transition_batch(list);
         if !self.bind(list, p, false) {
             return false;
         }
@@ -2993,6 +2995,7 @@ impl State {
     /// descriptors its tables hold.
     /// False if a required heap or root SRV is unavailable.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let _batch = crate::list::transition_batch(list);
         // Dispatches come here without `prepare_for`: the same check, so a
         // dispatch first in a new recording sets its root signature, heaps
         // and pipeline instead of trusting the last recording's.

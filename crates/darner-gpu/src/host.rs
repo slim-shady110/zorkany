@@ -1141,12 +1141,35 @@ fn textures_let_go() {
 /// Once a second at info: the process's committed memory and the card's
 /// memory in use (for the scene-change benchmark's table): whether they
 /// climb at scene changes, where residency waits pile up.
+///
+/// And the PC's commit charge beside it ([`commit_charge`]), which is what
+/// decides whether a PC needs its page file. Neither figure the log had says
+/// it: "committed" here is the process's private bytes, without the title's
+/// sections (`crate::procmem`); and the `compile memory:` line's "left to
+/// commit" (`GlobalMemoryStatusEx`) counts what an expandable page file can
+/// still grow to. On a 31 GB PC with a 16 GB card (RTX 5070 Ti, Series X,
+/// hardware RT, 2026-12-03), two seconds apart: "left to commit" 33,476 MB,
+/// and a charge of 51,438 MB of a limit of 53,131 MB. The page files grew
+/// from 20,480 to 21,510 MB over the run, and held about 0.3 GB of it
+/// (`Win32_PageFileUsage`): the charge is a promise, not RAM in use. The
+/// charge followed the private bytes, the card's memory with them: from the
+/// menu to the world it rose 13,249 MB while the private bytes rose
+/// 13,296 MB, 10,255 MB of it the card's use.
 fn memory_now(video: Option<[u64; 4]>) {
-    use crate::memcalls::ps::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use crate::memcalls::ps::{K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    let mut pi = PERFORMANCE_INFORMATION { cb: size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
+    // SAFETY: a sized structure the call fills in.
+    let charge = if unsafe { K32GetPerformanceInfo(&mut pi, pi.cb) } != 0 {
+        let page = pi.PageSize as u64;
+        let bytes = |pages: usize| (pages as u64).saturating_mul(page);
+        commit_charge(bytes(pi.CommitTotal), bytes(pi.CommitLimit), bytes(pi.CommitPeak), bytes(pi.PhysicalTotal))
+    } else {
+        String::new()
+    };
     let [budget, used, _, shared] = video.unwrap_or_default();
     let breakdown = if std::env::var_os("DARNER_CARD_BREAKDOWN").is_some() {
         format!("; {}", crate::resource::breakdown())
@@ -1154,13 +1177,64 @@ fn memory_now(video: Option<[u64; 4]>) {
         String::new()
     };
     tracing::info!(
-        "memory now: committed {} MB, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use{}",
+        "memory now: committed {} MB, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use{}{}",
         c.PagefileUsage >> 20,
         used >> 20,
         budget >> 20,
         shared >> 20,
+        charge,
         breakdown
     );
+}
+
+/// The PC's commit charge for [`memory_now`], all programs together: what
+/// Windows must back with RAM or the page file now (`total`), its `limit`
+/// (RAM plus the page files as they are now), the most since Windows started
+/// (`peak`, for every program and run since), and the RAM it is set against.
+/// What passes the RAM is what only a page file can back: with none, Windows
+/// refuses commit at the RAM, less what the system holds that is not
+/// pageable.
+fn commit_charge(total: u64, limit: u64, peak: u64, ram: u64) -> String {
+    let mb = |b: u64| b >> 20;
+    let past = |b: u64| match b.saturating_sub(ram) {
+        0 => "within the RAM".to_owned(),
+        over => format!("{} MB past the RAM", mb(over)),
+    };
+    format!(
+        "; the PC's commit charge {} MB of a limit of {} MB, against {} MB of RAM ({}; the most since Windows started {} MB, {})",
+        mb(total),
+        mb(limit),
+        mb(ram),
+        past(total),
+        mb(peak),
+        past(peak)
+    )
+}
+
+#[cfg(test)]
+mod commit_charge_tests {
+    use super::commit_charge;
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn a_charge_within_the_ram_says_so() {
+        let line = commit_charge(17_123 * MB, 50_906 * MB, 18_000 * MB, 31_650 * MB);
+        assert_eq!(
+            line,
+            "; the PC's commit charge 17123 MB of a limit of 50906 MB, against 31650 MB of RAM (within the RAM; the most \
+             since Windows started 18000 MB, within the RAM)"
+        );
+    }
+
+    #[test]
+    fn what_passes_the_ram_is_named_now_and_at_its_peak() {
+        let line = commit_charge(30_000 * MB, 34_734 * MB, 32_647 * MB, 32_000 * MB);
+        assert!(line.contains("against 32000 MB of RAM (within the RAM;"), "{line}");
+        assert!(line.ends_with("the most since Windows started 32647 MB, 647 MB past the RAM)"), "{line}");
+        let over = commit_charge(33_000 * MB, 34_734 * MB, 33_000 * MB, 32_000 * MB);
+        assert!(over.contains("(1000 MB past the RAM;"), "{over}");
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all

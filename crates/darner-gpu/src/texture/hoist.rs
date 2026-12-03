@@ -57,11 +57,27 @@ pub(crate) fn on() -> bool {
 
 /// How long a submission waits at most for the texture passes it may depend
 /// on (`DARNER_THIN_UPLOAD_WAIT_US`, 50000 when unset: runs 1421 (2000: 374 timeouts, flashes) vs 1422-1425 (50000: 0, clean)).
+/// Unset, it grows with slow frames ([`wait_limit_for`]).
 pub(crate) fn wait_limit() -> Duration {
-    static US: OnceLock<u64> = OnceLock::new();
-    Duration::from_micros(*US.get_or_init(|| {
-        std::env::var("DARNER_THIN_UPLOAD_WAIT_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50_000)
-    }))
+    static US: OnceLock<Option<u64>> = OnceLock::new();
+    let set = *US.get_or_init(|| std::env::var("DARNER_THIN_UPLOAD_WAIT_US").ok().and_then(|v| v.trim().parse().ok()));
+    match set {
+        Some(us) => Duration::from_micros(us),
+        None => wait_limit_for(crate::host::METER_FPS_TENTHS.load(Relaxed)),
+    }
+}
+
+/// The wait's limit when the player set none, at a frame rate of `fps_tenths` (tenths of a
+/// frame a second, 0: not counted yet): 50 ms, or two frames where those are longer, at most
+/// 200 ms. With frames of 100 to 170 ms (an RTX 4060 with frame generation at 3x, software
+/// ray tracing) a pass often took over 50 ms: 8 timeouts a minute, each a frame of faces
+/// without their skin, eyes and teeth showing (.03, AlphardPinscher, tomdepain). A pass that
+/// waits on the submitting thread itself still ends the wait at the cap.
+pub(crate) fn wait_limit_for(fps_tenths: u32) -> Duration {
+    const FLOOR_US: u64 = 50_000;
+    const CAP_US: u64 = 200_000;
+    let two_frames = if fps_tenths == 0 { 0 } else { 2 * 10_000_000 / u64::from(fps_tenths) };
+    Duration::from_micros(two_frames.clamp(FLOOR_US, CAP_US))
 }
 
 thread_local! {
@@ -323,6 +339,16 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+
+    /// The wait's limit: 50 ms at usual frame rates, two frames on slow ones, at most 200 ms.
+    #[test]
+    fn the_wait_limit_grows_with_slow_frames() {
+        assert_eq!(wait_limit_for(0), Duration::from_millis(50));
+        assert_eq!(wait_limit_for(600), Duration::from_millis(50));
+        assert_eq!(wait_limit_for(100), Duration::from_millis(200));
+        assert_eq!(wait_limit_for(80), Duration::from_millis(200));
+        assert_eq!(wait_limit_for(250), Duration::from_millis(80));
+    }
 
     /// With no pass open a take does not wait, and drains the queue.
     #[test]

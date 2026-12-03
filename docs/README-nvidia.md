@@ -63,6 +63,9 @@ cargo build --release --locked -p darner
 The diagnostics build (frame timelines, captures, GPU timing) is optional:
 `cargo build --locked --profile diag -p darner --features diagnostics`.
 
+Optional too: the release build with profile-guided optimisation, where the compiler is told which code ran
+in a run of yours (`scripts\pgo.ps1`; its header has the three steps and how long the last one can take).
+
 ## Set up
 
 1. **Point it at your copy.** Copy `darner.example.toml` to `darner.toml` (git-ignored) and set `game_dir` to

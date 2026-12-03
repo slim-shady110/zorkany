@@ -19183,6 +19183,22 @@ fn exit_after_world() {
     let Some(since) = crate::world_since() else { return };
     if since.elapsed().as_secs() >= after_s {
         tracing::info!(after_s, "ending the process {after_s} s after the world was first drawn (DARNER_EXIT_AFTER_WORLD_S)");
+        // The instrumented build of profile-guided optimisation (`scripts\pgo.ps1 instrument`:
+        // `-Cprofile-generate --cfg darner_pgo_gen`) writes its profile here: the profile
+        // runtime writes it from an atexit handler, and `std::process::exit` is ExitProcess
+        // on Windows, which runs none. A cfg and not a cargo feature, as a feature changes
+        // the crates' symbol names and the profile is matched by them. Without
+        // `-Cprofile-generate` a build with the cfg does not link (the writer is not there).
+        #[cfg(darner_pgo_gen)]
+        {
+            unsafe extern "C" {
+                fn __llvm_profile_write_file() -> i32;
+            }
+            // SAFETY: the profile runtime's own writer, which takes no arguments and may be
+            // called at any time.
+            let failed = unsafe { __llvm_profile_write_file() };
+            tracing::info!(failed, "instrumented build: the profile was written (0) or not (anything else)");
+        }
         // (The log writer drains and flushes in this time.)
         std::thread::sleep(std::time::Duration::from_millis(400));
         std::process::exit(0);

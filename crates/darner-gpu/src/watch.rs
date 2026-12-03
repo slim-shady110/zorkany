@@ -3536,6 +3536,24 @@ fn publish_range(first: usize, last: usize) {
     }
 }
 
+/// `DARNER_FAST_GUARD=0` disables the lock-free clean/held fast path in [`guard`].
+#[inline]
+fn fast_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_FAST_GUARD").as_deref() != Some(std::ffi::OsStr::new("0")))
+}
+
+#[inline]
+fn clean_or_held_lockfree(first: usize, last: usize) -> bool {
+    for word in first / 64..last.div_ceil(64) {
+        let mask = in_word(word * 64, first, last);
+        if (CLEAN_BITS.word(word) | HELD_BITS.word(word)) & mask != mask {
+            return false;
+        }
+    }
+    true
+}
+
 fn clean_or_held(g: &Guards, first: usize, last: usize) -> bool {
     for word in first / 64..last.div_ceil(64) {
         let mask = in_word(word * 64, first, last);
@@ -4542,6 +4560,17 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // the guards look at it, or the guards take it for absent memory.
     if crate::gpu_owned::any_in(first, last) {
         crate::gpu_owned::ensure_cpu_accessible(start, end.saturating_sub(start));
+    }
+    if fast_publish()
+        && fast_guard()
+        && !unsettled(first, last)
+        && clean_or_held_lockfree(first, last)
+        && !unsettled(first, last)
+        && !BESIDE.any(first, last)
+    {
+        #[cfg(feature = "diagnostics")]
+        tally(3, 1);
+        return Some(Vec::new());
     }
     let known = !*ASK.get_or_init(|| std::env::var_os("DARNER_GUARD_ASK").is_some_and(|v| v == "1"))
         && (PROTECTED.any(first, first + 1) || {

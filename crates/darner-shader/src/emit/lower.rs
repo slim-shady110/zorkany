@@ -2102,6 +2102,17 @@ impl<'a> Lower<'a> {
             }
         };
         let c = self.cur;
+        if sub.is_none()
+            && n > 1
+            && Self::wide_loads()
+            && let Some(h) = h
+        {
+            let vals = self.raw_dwords(h, off, n);
+            for (k, x) in vals.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u16), x, guard);
+            }
+            return Ok(());
+        }
         let dword = |l: &mut Self, byte: V| -> Result<V, Why> {
             match h {
                 None => l.code_dword(byte),
@@ -7905,11 +7916,22 @@ impl<'a> Lower<'a> {
 
     fn view_dwords(&mut self, h: V, addr: V, count: u32, bounds: Option<(V, V)>) -> Vec<V> {
         let c = self.cur;
-        let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let u = self.s.m.undef(self.s.t.i32);
         let mut out = Vec::with_capacity(count as usize);
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let a = self.view_byte(bounds, addr, 4 * first, 4 * n);
+            let align_bytes = {
+                let proved = self.s.m.proved_align(a);
+                if n == 4 && proved >= 16 {
+                    16
+                } else if n >= 2 && proved >= 8 {
+                    8
+                } else {
+                    4
+                }
+            };
+            let al = self.s.m.i32(align_bytes);
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,

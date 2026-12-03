@@ -163,7 +163,7 @@ fn linear_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource
 fn linear_buffer_from(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource, u64)> {
     let size = total.max(64 << 10).next_power_of_two();
     if size > LINEAR_ITEM_MOST {
-        return host.uav_buffer(total).map(|b| (b, 0));
+        return host.uav_buffer_scratch(total).map(|b| (b, 0));
     }
     let spare = {
         let mut all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
@@ -175,7 +175,7 @@ fn linear_buffer_from(host: &crate::host::Host, total: u64) -> Option<(ID3D12Res
     };
     match spare {
         Some(SpareLinear(buffer)) => Some((buffer, size)),
-        None => host.uav_buffer(size).map(|b| (b, size)),
+        None => host.uav_buffer_scratch(size).map(|b| (b, size)),
     }
 }
 
@@ -615,7 +615,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let buffer = if direct(of_from.Format, of_to.Format) {
                     None
                 } else {
-                    let Some(buffer) = host.uav_buffer(bytes[0]) else {
+                    let Some(buffer) = host.uav_buffer_scratch(bytes[0]) else {
                         return false;
                     };
                     crate::cardledger::retag(&buffer, crate::cardledger::Kind::Scratch);
@@ -1374,7 +1374,7 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
             at += u64::from(fa.RowPitch) * u64::from(rows) * u64::from(fa.Depth.max(1));
         }
     }
-    let Some(buffer) = host.uav_buffer(at.max(512)) else { return false };
+    let Some(buffer) = host.uav_buffer_scratch(at.max(512)) else { return false };
     crate::cardledger::retag(&buffer, crate::cardledger::Kind::Scratch);
     list.keep(&buffer);
     {

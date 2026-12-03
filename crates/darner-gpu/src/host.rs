@@ -21178,7 +21178,9 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     buffer_resident(&self.device, b)?;
-                    hot_buffer(&self.device, b);
+                    if written {
+                        hot_buffer(&self.device, b);
+                    }
                     buffer_mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
@@ -21220,8 +21222,20 @@ impl Host {
         self.uav_buffer_now(size)
     }
 
-    /// [`Host::uav_buffer`], made now.
+    /// [`Host::uav_buffer`], made now (tagged `HIGH` residency priority for
+    /// persistent GDDR6 card buffers).
     pub(crate) fn uav_buffer_now(&self, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_with_priority(size, true)
+    }
+
+    /// Transient/scratch device-local UAV buffer kept at normal residency
+    /// priority so short-lived scratch allocations do not trigger
+    /// `SetResidencyPriority` or compete with persistent card buffers.
+    pub(crate) fn uav_buffer_scratch(&self, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_with_priority(size, false)
+    }
+
+    fn uav_buffer_with_priority(&self, size: u64, prioritise: bool) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -21262,7 +21276,8 @@ impl Host {
             Some(b) if wait_resident_buffers() => resident_soon(&self.device, b, true),
             _ => buffer_mapped(&self.device),
         });
-        if made.is_ok()
+        if prioritise
+            && made.is_ok()
             && let Some(b) = &buffer
         {
             hot_buffer(&self.device, b);

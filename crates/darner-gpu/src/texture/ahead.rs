@@ -514,11 +514,21 @@ impl Job {
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
-        job.staging.uploaded.store(true, Relaxed);
-        job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
+        let staging = &job.staging;
+        {
+            let last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+            // After listed() times out, a draw list can keep and refresh this
+            // staging buffer. It sets once=false before refreshing under this
+            // lock. Only the original one-shot upload can still be marked clean.
+            if staging.once.load(Relaxed) {
+                staging.uploaded.store(true, Relaxed);
+                staging.dirty.store(false, Relaxed);
+                *staging.holds.lock().unwrap_or_else(|e| e.into_inner()) =
+                    last.hash.map(|hash| (staging.first, hash));
+            }
+        }
         job.copy.ahead.store(DONE, Relaxed);
-        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        BYTES.fetch_sub(staging.read as u64, Relaxed);
     }
     for job in &jobs {
         let us = job.asked.elapsed().as_micros() as u64;
@@ -700,6 +710,111 @@ mod tests {
             assert!(seen == expected.as_slice(), "level 0's blocks");
             back.Unmap(0, None);
         }
+    }
+
+    #[test]
+    #[ignore = "requires its own Windows process with DARNER_PRELUDE_UPLOADS=1"]
+    fn late_completion_keeps_a_newer_list_refresh() {
+        use crate::memcalls::sys::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        use crate::texture::upload_from;
+
+        assert!(crate::texture::prelude_uploads());
+        let host = crate::host::host().expect("a D3D12 device is required");
+        let _watch = crate::watch::one_view_test();
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let size = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: this test owns the allocation through the end of the readback.
+        let ptr = unsafe {
+            VirtualAlloc(
+                std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE,
+            )
+        }.cast::<u8>();
+        assert!(!ptr.is_null());
+        // SAFETY: VirtualAlloc committed at least size bytes.
+        let tiled = unsafe { std::slice::from_raw_parts_mut(ptr, size) };
+        tiled.fill(0x1b);
+        let resource = crate::resource::texture_at(ptr as u64, &desc).unwrap();
+        crate::resource::want_level(resource, 0);
+
+        let Some(Taken::New(job)) = claim(resource, 0, u64::MAX) else { panic!("not taken") };
+        let mut worker = Worker::new(&host.device, workers().unwrap().clone()).unwrap();
+        worker.copy(std::slice::from_ref(&job), 1).unwrap();
+
+        let submit = |elapsed: &mut std::time::Duration| {
+            let list = host.new_list().unwrap();
+            let before = std::time::Instant::now();
+            upload_from(&list, resource, 0);
+            *elapsed = before.elapsed();
+            list.close();
+            host.execute(&[&list]);
+        };
+
+        // Keep the worker's completion pending after the real fence has signaled.
+        // The first draw list takes over the staging buffer after listed() times out.
+        let mut waited = std::time::Duration::ZERO;
+        submit(&mut waited);
+        assert!(waited >= std::time::Duration::from_secs(1), "{waited:?}");
+        assert!(!job.staging.once.load(Relaxed));
+        assert!(!job.staging.dirty.load(Relaxed));
+
+        const ROW_PITCH: u32 = 1024;
+        const LEVEL_BYTES: usize = ROW_PITCH as usize * 64;
+        let updated = vec![0xb7; LEVEL_BYTES];
+        job.staging.layout.tile(tiled, 0, 0, &updated, ROW_PITCH as usize, LEVEL_BYTES).unwrap();
+        job.staging.refresh();
+        assert!(job.staging.dirty.load(Relaxed));
+        let copy = job.copy.clone();
+        finish(vec![job]);
+        submit(&mut waited);
+
+        let back = host.read_back_buffer(LEVEL_BYTES as u64).unwrap();
+        let list = host.new_list().unwrap();
+        crate::list::ensure_state(&list, resource, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: the readback buffer lives until the copy completes.
+            pResource: unsafe { std::mem::transmute_copy(&back) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(98),
+                        Width: 256,
+                        Height: 256,
+                        Depth: 1,
+                        RowPitch: ROW_PITCH,
+                    },
+                },
+            },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: the host texture lives until the copy completes.
+            pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        // SAFETY: these are valid locations for one BC7 mip.
+        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        list.close();
+        host.execute(&[&list]);
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the completed command filled the whole readback buffer.
+        let (first, matched) = unsafe {
+            back.Map(0, None, Some(&mut data)).unwrap();
+            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), LEVEL_BYTES);
+            let result = (bytes[0], bytes == updated);
+            back.Unmap(0, None);
+            result
+        };
+        drop(list);
+        crate::resource::resource_release(resource);
+        crate::watch::title_memory_freed(ptr as usize, size);
+        // SAFETY: all commands are complete and neither source reference is used again.
+        unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) };
+        assert!(matched, "first BC7 byte was {first:#04x}, expected 0xb7");
     }
 
     #[test]

@@ -875,6 +875,28 @@ impl Module {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn cond_branch_and_store_blocks(&self) -> (usize, Vec<usize>) {
+        let cond_branches = self
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.term, Some(Term::CondBr(..))))
+            .count();
+        let store_blocks = self
+            .blocks
+            .iter()
+            .filter_map(|blk| {
+                let n = blk
+                    .body
+                    .iter()
+                    .filter(|&&id| matches!(self.insts[id as usize].op, Op::Store(..)))
+                    .count();
+                (n > 0).then_some(n)
+            })
+            .collect();
+        (cond_branches, store_blocks)
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");

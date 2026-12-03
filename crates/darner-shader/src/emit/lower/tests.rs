@@ -1361,3 +1361,157 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
         "clamp_hdr must replace NaN with 0.0, not +65024.0"
     );
 }
+
+#[test]
+fn ds_write_b128_coalesces_lds_bounds_into_single_diamond() {
+    // ds_write_b128 v2, v[4:7] in a Wave32 compute shader with 64 dwords of LDS.
+    let words: [u32; 7] = [
+        0x7E08_0281, // v_mov_b32 v4, 1
+        0x7E0A_0282, // v_mov_b32 v5, 2
+        0x7E0C_0283, // v_mov_b32 v6, 3
+        0x7E0E_0284, // v_mov_b32 v7, 4
+        0xD876_0000, // ds_write_b128 v2, v[4:7]
+        0x0000_0402,
+        S_ENDPGM,
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: (5 << 1) | (1 << 15),
+            threads: [32, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, false, 16).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    INSPECT_OFFSETS.set(Some(|m| {
+        let (cond_branches, store_blocks) = m.cond_branch_and_store_blocks();
+        assert_eq!(cond_branches, 1, "ds_write_b128 should emit 1 bounds diamond, not 4");
+        assert_eq!(store_blocks, vec![4], "all 4 dwords of ds_write_b128 must be stored in one block");
+    }));
+    lower(&parts).expect("lower ds_write_b128");
+    assert!(INSPECT_OFFSETS.get().is_none());
+}
+
+#[test]
+fn s_barrier_narrows_uav_fence_only_when_no_uav_write_can_precede() {
+    thread_local! {
+        static MODES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let make_cs = |body: &[u32]| -> Vec<u64> {
+        let mut words = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            (0x3D << 26) | (0x02 << 18) | (8 << 6) | 2,
+            125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
+        ];
+        words.extend_from_slice(body);
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (5 << 1) | (1 << 15),
+                threads: [32, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        MODES.with(|v| v.borrow_mut().clear());
+        INSPECT_OFFSETS.set(Some(|m| {
+            let modes: Vec<u64> = m
+                .call_args("dx.op.barrier")
+                .filter_map(|args| m.int_k(args[1]).map(|(_, mode)| mode))
+                .collect();
+            MODES.with(|v| *v.borrow_mut() = modes);
+        }));
+        lower(&parts).expect("lower s_barrier CS");
+        assert!(INSPECT_OFFSETS.get().is_none());
+        MODES.with(|v| v.borrow().clone())
+    };
+
+    let trailing_store: [u32; 4] = [
+        0x7E08_0281, // v_mov_b32 v4, 1
+        0xBF8A_0000, // s_barrier
+        0xE070_1000,
+        0x8002_0402, // buffer_store_dword v4, v2, s[8:11], 0 offen
+    ];
+    assert_eq!(make_cs(&trailing_store), vec![9], "trailing-only UAV store must narrow s_barrier to 1|8");
+
+    let leading_store: [u32; 4] = [
+        0x7E08_0281,
+        0xE070_1000,
+        0x8002_0402,
+        0xBF8A_0000,
+    ];
+    assert_eq!(make_cs(&leading_store), vec![11], "preceding UAV store must keep 1|2|8");
+
+    let loop_store: [u32; 6] = [
+        0x7E08_0281,
+        0xBF8A_0000,
+        0xE070_1000,
+        0x8002_0402,
+        0xBF06_8000,
+        0xBF85_FFFB,
+    ];
+    assert_eq!(make_cs(&loop_store), vec![11], "loop backedge from UAV store must keep 1|2|8");
+}

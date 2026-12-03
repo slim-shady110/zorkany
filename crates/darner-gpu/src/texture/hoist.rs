@@ -80,6 +80,11 @@ pub(crate) struct Hoist<T> {
     waiting: AtomicU64,
     lock: Mutex<()>,
     closed: Condvar,
+    /// Passes opened so far, and the numbers of those still open
+    /// ([`Hoist::take_before`]).
+    opened: AtomicU64,
+    live: Mutex<std::collections::BTreeSet<u64>>,
+    ended: Condvar,
 }
 
 /// What [`Hoist::take`] found.
@@ -96,6 +101,8 @@ pub(crate) struct Open<'a, T> {
     side: usize,
     /// Counted in this thread's [`HELD`] (not for [`Hoist::open_detached`]).
     held: bool,
+    /// Its number among the passes opened ([`Hoist::opened`]).
+    number: u64,
 }
 
 impl<T> Hoist<T> {
@@ -107,7 +114,16 @@ impl<T> Hoist<T> {
             waiting: AtomicU64::new(0),
             lock: Mutex::new(()),
             closed: Condvar::new(),
+            opened: AtomicU64::new(0),
+            live: Mutex::new(std::collections::BTreeSet::new()),
+            ended: Condvar::new(),
         }
+    }
+
+    /// How many passes were opened so far: a list that closes now read
+    /// slots only those may have taken out ([`Hoist::take_before`]).
+    pub(crate) fn opened(&self) -> u64 {
+        self.opened.load(SeqCst)
     }
 
     /// Opens a pass in the current epoch.
@@ -123,6 +139,14 @@ impl<T> Hoist<T> {
     }
 
     fn open_on(&self, held: bool) -> Open<'_, T> {
+        // (Live before it is counted: whoever sees the count finds it.)
+        let number = {
+            let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            let number = self.opened.load(SeqCst) + 1;
+            live.insert(number);
+            self.opened.store(number, SeqCst);
+            number
+        };
         loop {
             let epoch = self.epoch.load(SeqCst);
             let side = (epoch & 1) as usize;
@@ -133,7 +157,7 @@ impl<T> Hoist<T> {
                 if held {
                     HELD.set(HELD.get() + 1);
                 }
-                return Open { hoist: self, side, held };
+                return Open { hoist: self, side, held, number };
             }
             self.close(side);
         }
@@ -179,6 +203,31 @@ impl<T> Hoist<T> {
 }
 
 impl<T> Hoist<T> {
+    /// Waits at most `limit` for the passes numbered up to `before` (as
+    /// [`Hoist::opened`] gave it) to end, and takes what is queued. Passes
+    /// opened later are not waited for; what they queue goes to a later
+    /// take. (The epochs are left alone: use this or [`Hoist::take`].)
+    pub(crate) fn take_before(&self, before: u64, limit: Duration) -> Taken<T> {
+        let started = Instant::now();
+        let mut timed_out = false;
+        let mut waited = Duration::ZERO;
+        if HELD.get() == 0 {
+            let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            while live.first().is_some_and(|&n| n <= before) {
+                waited = started.elapsed().max(Duration::from_micros(1));
+                let left = limit.saturating_sub(started.elapsed());
+                if left.is_zero() {
+                    timed_out = true;
+                    break;
+                }
+                live = self.ended.wait_timeout(live, left).unwrap_or_else(|e| e.into_inner()).0;
+                waited = started.elapsed().max(Duration::from_micros(1));
+            }
+        }
+        let items = std::mem::take(&mut *self.queue.lock().unwrap_or_else(|e| e.into_inner()));
+        Taken { items, waited, timed_out }
+    }
+
     /// What is queued, without closing the epoch or waiting: passes still
     /// open stay for a later [`Hoist::take`].
     pub(crate) fn take_queued(&self) -> Taken<T> {
@@ -192,6 +241,11 @@ impl<T> Drop for Open<'_, T> {
         if self.held {
             HELD.set(HELD.get().saturating_sub(1));
         }
+        {
+            let mut live = self.hoist.live.lock().unwrap_or_else(|e| e.into_inner());
+            live.remove(&self.number);
+        }
+        self.hoist.ended.notify_all();
         self.hoist.close(self.side);
     }
 }
@@ -216,10 +270,18 @@ pub(crate) fn push(upload: PreludeUpload) {
     HOISTED.push(upload);
 }
 
+/// How many texture passes were opened so far (a list's mark at its close).
+pub(crate) fn opened() -> u64 {
+    HOISTED.opened()
+}
+
 /// At a submission, before its first list's uploads: the uploads recorded
-/// by the passes that may have taken out a slot its lists read.
-pub(crate) fn take() -> Vec<PreludeUpload> {
-    let taken = HOISTED.take(wait_limit());
+/// by the passes that may have taken out a slot its lists read, those
+/// opened before the last of them closed (`before`, [`opened`] then).
+/// Waiting for every pass still open, also those opened after all of its
+/// lists were translated, cost pmfwiw 29 ms a second (.03, RTX 4070 Ti).
+pub(crate) fn take(before: u64) -> Vec<PreludeUpload> {
+    let taken = HOISTED.take_before(before, wait_limit());
     let us = taken.waited.as_micros() as u64;
     if us > 0 {
         STATS[5].fetch_add(1, Relaxed);
@@ -273,6 +335,47 @@ mod tests {
         assert!(!taken.timed_out);
         assert!(taken.waited < Duration::from_secs(1));
         assert!(hoist.take(Duration::ZERO).items.is_empty());
+    }
+
+    /// A take before a mark waits for the passes opened up to it, not for
+    /// one opened after it.
+    #[test]
+    fn take_before_waits_only_for_passes_opened_before_the_mark() {
+        let hoist = Arc::new(Hoist::<u32>::new());
+        let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let early = {
+            let hoist = hoist.clone();
+            std::thread::spawn(move || {
+                let open = hoist.open();
+                opened_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+                hoist.push(1);
+                drop(open);
+                // A later pass, open until told.
+                let late = hoist.open();
+                opened_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                hoist.push(2);
+                drop(late);
+            })
+        };
+        opened_rx.recv().unwrap();
+        let mark = hoist.opened();
+        assert_eq!(mark, 1);
+        let taken = hoist.take_before(mark, Duration::from_secs(10));
+        assert!(!taken.timed_out);
+        assert_eq!(taken.items, vec![1]);
+        assert!(taken.waited >= Duration::from_millis(30));
+        opened_rx.recv().unwrap();
+        // The later pass is open; a take before the old mark does not wait.
+        let quick = hoist.take_before(mark, Duration::from_secs(10));
+        assert!(quick.items.is_empty());
+        assert_eq!(quick.waited, Duration::ZERO);
+        go_tx.send(()).unwrap();
+        let rest = hoist.take_before(u64::MAX, Duration::from_secs(10));
+        assert_eq!(rest.items, vec![2]);
+        early.join().unwrap();
     }
 
     /// A take of what is queued does not wait for an open pass, and leaves

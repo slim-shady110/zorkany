@@ -5585,6 +5585,10 @@ struct Deferred {
     /// The list skipped the frame's heap buffer pass, done by another list
     /// (`DARNER_THIN_HEAP_ORDER`): its submission waits for that pass.
     skipped_heap_pass: bool,
+    /// Texture passes opened when the list closed (`crate::texture::hoist`):
+    /// its submission waits for those. `None`: not closed through
+    /// [`HostList::close`], all are waited for.
+    upload_mark: Option<u64>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -5749,6 +5753,7 @@ impl Deferred {
         self.budget_zeroed = false;
         self.indirect_readable = 0;
         self.skipped_heap_pass = false;
+        self.upload_mark = None;
         self.framegen_camera = Default::default();
         // The list's submissions finished: its frame generation snapshots
         // go back to their pool (`crate::streamline::fg_snapshot` reuses
@@ -12086,8 +12091,17 @@ impl Host {
         // title list, ahead of that list's own (`crate::texture::hoist`).
         // (Our list of steps done on the card, if any, samples no title
         // texture.)
-        let mut hoisted = if crate::texture::hoist::on() { crate::texture::hoist::take() } else { Vec::new() };
         let first_title_run = usize::from(own.is_some());
+        let mut hoisted = if crate::texture::hoist::on() {
+            let before = runs[first_title_run.min(runs.len())..]
+                .iter()
+                .map(|r| r.deferred().upload_mark.unwrap_or(u64::MAX))
+                .max()
+                .unwrap_or(0);
+            crate::texture::hoist::take(before)
+        } else {
+            Vec::new()
+        };
         for (run_idx, list) in runs.iter().enumerate() {
             let mut claimed = Vec::new();
             if run_idx == first_title_run && !hoisted.is_empty() {
@@ -13173,6 +13187,10 @@ impl HostList {
         self.card_budget_out();
         if !coming_at_submit() {
             self.take_coming();
+        }
+        // (Its reads of slots by index are all recorded by now.)
+        if crate::texture::hoist::on() {
+            self.deferred().upload_mark = Some(crate::texture::hoist::opened());
         }
         crate::cardmeter::end_pipeline(
             &self.list,

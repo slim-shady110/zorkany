@@ -3201,15 +3201,122 @@ fn all_unique_ptrs(ptrs: &[usize]) -> bool {
     sorted.windows(2).all(|w| w[0] != w[1])
 }
 
+/// Whether prelude recording runs on a dedicated worker thread overlapped with
+/// `batch.fill`/`batch.flush`/snapshots/`card_take` and parallelizes at >= 2
+/// preludes (`DARNER_ASYNC_PRELUDES=0` disables).
+fn async_preludes_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_ASYNC_PRELUDES").is_none_or(|v| v != "0"))
+}
+
+struct PreludeWorkerState {
+    pending: Option<Vec<(usize, PreludeJob)>>,
+    done: Option<Vec<Option<ID3D12CommandList>>>,
+}
+
+// SAFETY: `PreludeJob` is `Send`, and `ID3D12CommandList` is free-threaded.
+unsafe impl Send for PreludeWorkerState {}
+
+struct PreludeWorker {
+    state: Mutex<PreludeWorkerState>,
+    wake: std::sync::Condvar,
+    finished: std::sync::Condvar,
+}
+
+fn prelude_worker() -> &'static PreludeWorker {
+    static WORKER: OnceLock<PreludeWorker> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let w = PreludeWorker {
+            state: Mutex::new(PreludeWorkerState { pending: None, done: None }),
+            wake: std::sync::Condvar::new(),
+            finished: std::sync::Condvar::new(),
+        };
+        let ptr = &w as *const PreludeWorker as usize;
+        // Wait: `w` is moved into `OnceLock`, so spawn the thread after init!
+        let _ = ptr;
+        w
+    })
+}
+
+fn prelude_worker_started() -> &'static PreludeWorker {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    let w = prelude_worker();
+    STARTED.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("darner-prelude".into())
+            .spawn(move || {
+                let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    while guard.pending.is_none() {
+                        guard = w.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let jobs = guard.pending.take().unwrap();
+                    drop(guard);
+                    let res = record_preludes(&jobs);
+                    guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.done = Some(res);
+                    w.finished.notify_one();
+                }
+            })
+            .expect("spawn darner-prelude thread");
+    });
+    w
+}
+
+struct AsyncPreludes {
+    slots: Vec<usize>,
+    joined: bool,
+}
+
+impl AsyncPreludes {
+    fn start(jobs: Vec<(usize, PreludeJob)>, slots: Vec<usize>) -> Self {
+        let w = prelude_worker_started();
+        let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.done = None;
+        guard.pending = Some(jobs);
+        w.wake.notify_one();
+        Self { slots, joined: false }
+    }
+
+    fn join(mut self, lists: &mut [Option<ID3D12CommandList>]) {
+        let w = prelude_worker_started();
+        let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.done.is_none() {
+            guard = w.finished.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        let recorded = guard.done.take().unwrap();
+        self.joined = true;
+        drop(guard);
+        for (slot, cmd) in self.slots.iter().copied().zip(recorded) {
+            lists[slot] = cmd;
+        }
+    }
+}
+
+impl Drop for AsyncPreludes {
+    fn drop(&mut self) {
+        if !self.joined {
+            let w = prelude_worker_started();
+            let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.done.is_none() {
+                guard = w.finished.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            let _ = guard.done.take();
+            self.joined = true;
+        }
+    }
+}
+
 /// Records all non-empty prelude plans of a submission, in parallel across
-/// `each_under` when there are at least 4 distinct `HostList`s.
+/// `each_under` when there are at least 2 distinct `HostList`s (4 if `DARNER_ASYNC_PRELUDES=0`).
 fn record_preludes(jobs: &[(usize, PreludeJob)]) -> Vec<Option<ID3D12CommandList>> {
     if jobs.is_empty() {
         return Vec::new();
     }
+    let min_parallel = if async_preludes_on() { 2 } else { 4 };
     let detiles_serial = crate::gpudetile::detiler().is_some()
         && jobs.iter().any(|(_, j)| !j.plan.detiles.is_empty() || !j.plan.uploads.is_empty());
-    let parallel = jobs.len() >= 4 && !detiles_serial && {
+    let parallel = jobs.len() >= min_parallel && !detiles_serial && {
         let ptrs: Vec<usize> = jobs.iter().map(|(_, j)| j.list as usize).collect();
         all_unique_ptrs(&ptrs)
     };
@@ -12004,17 +12111,33 @@ impl Host {
             }
             card_wait |= list.card_written_any();
         }
-        let recorded = record_preludes(&pending_preludes);
-        let mut recorded_iter = pending_preludes.into_iter().zip(recorded).peekable();
-        for (run_idx, list) in runs.iter().enumerate() {
-            firsts.push(lists.len());
-            if let Some((_, prelude)) = recorded_iter.next_if(|((idx, _), _)| *idx == run_idx)
-                && let Some(prelude) = prelude
-            {
-                lists.push(Some(prelude));
+        let async_preludes = if async_preludes_on() && !pending_preludes.is_empty() {
+            let mut prelude_slots = Vec::with_capacity(pending_preludes.len());
+            let mut pend_idx = 0usize;
+            for (run_idx, list) in runs.iter().enumerate() {
+                firsts.push(lists.len());
+                if pend_idx < pending_preludes.len() && pending_preludes[pend_idx].0 == run_idx {
+                    prelude_slots.push(lists.len());
+                    lists.push(None);
+                    pend_idx += 1;
+                }
+                lists.push(list.list.cast().ok());
             }
-            lists.push(list.list.cast().ok());
-        }
+            Some(AsyncPreludes::start(pending_preludes, prelude_slots))
+        } else {
+            let recorded = record_preludes(&pending_preludes);
+            let mut recorded_iter = pending_preludes.into_iter().zip(recorded).peekable();
+            for (run_idx, list) in runs.iter().enumerate() {
+                firsts.push(lists.len());
+                if let Some((_, prelude)) = recorded_iter.next_if(|((idx, _), _)| *idx == run_idx)
+                    && let Some(prelude) = prelude
+                {
+                    lists.push(Some(prelude));
+                }
+                lists.push(list.list.cast().ok());
+            }
+            None
+        };
         batch.fill();
         next("submit: the last refreshes");
         batch.flush();
@@ -12147,6 +12270,9 @@ impl Host {
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
+        }
+        if let Some(ap) = async_preludes {
+            ap.join(&mut lists);
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));

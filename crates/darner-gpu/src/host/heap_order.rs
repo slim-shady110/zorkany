@@ -96,10 +96,15 @@ fn steps(passes: &[Pass]) -> (Vec<Step>, u64) {
 }
 
 /// At a submission, under its lock, before anything looks at its steps:
-/// what passes queued (waiting for those this submission's lists may have
-/// skipped) goes in front of `first`'s steps.
-pub(crate) fn take_into(first: &HostList) {
-    let taken = QUEUED.take(crate::texture::hoist::wait_limit());
+/// what passes queued goes in front of `first`'s steps. Only when one of its
+/// lists `skipped` the frame's pass does it wait for the passes still open;
+/// else it takes what is queued, and the open passes stay for the next
+/// take. Every submission waited: pmfwiw's RTX 4070 Ti, .03 against the
+/// release, 63 ms a second, 3.2 ms a frame under the submission lock, the
+/// title 4.8 ms a frame longer at presents, five times as many frames over
+/// 50 ms ("feels heavy" at the same frame rate).
+pub(crate) fn take_into(first: &HostList, skipped: bool) {
+    let taken = if skipped { QUEUED.take(crate::texture::hoist::wait_limit()) } else { QUEUED.take_queued() };
     let us = taken.waited.as_micros() as u64;
     if us > 0 {
         STATS[5].fetch_add(1, Ordering::Relaxed);

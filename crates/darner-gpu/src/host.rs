@@ -5582,6 +5582,9 @@ enum Step {
 #[derive(Default)]
 struct Deferred {
     framegen_camera: crate::streamline::fsr::camera::Recording,
+    /// The list skipped the frame's heap buffer pass, done by another list
+    /// (`DARNER_THIN_HEAP_ORDER`): its submission waits for that pass.
+    skipped_heap_pass: bool,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -5745,6 +5748,7 @@ impl Deferred {
         self.texture_backs.clear();
         self.budget_zeroed = false;
         self.indirect_readable = 0;
+        self.skipped_heap_pass = false;
         self.framegen_camera = Default::default();
         // The list's submissions finished: its frame generation snapshots
         // go back to their pool (`crate::streamline::fg_snapshot` reuses
@@ -11772,7 +11776,7 @@ impl Host {
         if let Some(first) = runs.first()
             && heap_order::on()
         {
-            heap_order::take_into(first);
+            heap_order::take_into(first, runs.iter().any(|r| r.deferred().skipped_heap_pass));
         }
         next("submit: upscaling bookkeeping");
         // Upscalings these lists recorded, in submission order: the next
@@ -15182,6 +15186,12 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    /// The list read the heap's buffers by index without doing the frame's
+    /// heap buffer pass itself (`heap_order`).
+    pub(crate) fn skipped_heap_pass(&self) {
+        self.deferred().skipped_heap_pass = true;
     }
 
     /// Whether `key` was asked about ([`HostList::first_use`]) since the

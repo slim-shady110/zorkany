@@ -178,6 +178,15 @@ impl<T> Hoist<T> {
     }
 }
 
+impl<T> Hoist<T> {
+    /// What is queued, without closing the epoch or waiting: passes still
+    /// open stay for a later [`Hoist::take`].
+    pub(crate) fn take_queued(&self) -> Taken<T> {
+        let items = std::mem::take(&mut *self.queue.lock().unwrap_or_else(|e| e.into_inner()));
+        Taken { items, waited: Duration::ZERO, timed_out: false }
+    }
+}
+
 impl<T> Drop for Open<'_, T> {
     fn drop(&mut self) {
         if self.held {
@@ -264,6 +273,36 @@ mod tests {
         assert!(!taken.timed_out);
         assert!(taken.waited < Duration::from_secs(1));
         assert!(hoist.take(Duration::ZERO).items.is_empty());
+    }
+
+    /// A take of what is queued does not wait for an open pass, and leaves
+    /// it open for the next take, which waits for it.
+    #[test]
+    fn take_queued_leaves_open_passes_for_the_next_take() {
+        let hoist = Arc::new(Hoist::<u32>::new());
+        hoist.push(1);
+        let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let pass = {
+            let hoist = hoist.clone();
+            std::thread::spawn(move || {
+                let open = hoist.open();
+                opened_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+                hoist.push(7);
+                drop(open);
+            })
+        };
+        opened_rx.recv().unwrap();
+        let quick = hoist.take_queued();
+        assert_eq!(quick.items, vec![1]);
+        assert_eq!(quick.waited, Duration::ZERO);
+        go_tx.send(()).unwrap();
+        let taken = hoist.take(Duration::from_secs(10));
+        assert!(!taken.timed_out);
+        assert_eq!(taken.items, vec![7]);
+        pass.join().unwrap();
     }
 
     /// A take waits for a pass of the epoch it closes, and gets what that

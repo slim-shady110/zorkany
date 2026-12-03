@@ -2019,6 +2019,13 @@ struct Hosted {
     creation: std::sync::atomic::AtomicU8,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
+    /// A texture of another shape was placed at its address since it was
+    /// last asked for ([`supersede_at`], `DARNER_TEXTURE_SUPERSEDED`): the
+    /// title keeps another texture there now.
+    superseded: std::sync::atomic::AtomicBool,
+    /// When [`let_go_superseded`] last let its host copy go
+    /// (`crate::host::moment`; 0: not since it was made again).
+    superseded_gone: std::sync::atomic::AtomicU64,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// The lowest level a view asked for since it had no host copy
@@ -3151,6 +3158,16 @@ fn hosted_with(
         if r.host.gone.load(Relaxed) {
             KINDS[4].fetch_add(1, Relaxed);
             KINDS[5].fetch_add(host.bytes, Relaxed);
+        }
+        // Let go as superseded and made again: in use after all, so its own
+        // again ([`let_go_superseded`]); back soon, let go too soon.
+        r.host.superseded.store(false, Relaxed);
+        let superseded_gone = r.host.superseded_gone.swap(0, Relaxed);
+        if superseded_gone != 0 {
+            PLACED_SUPERSEDED[4].fetch_add(1, Relaxed);
+            if !crate::host::long_ago(superseded_gone, SUPERSEDED_BACK_MS, 0) {
+                PLACED_SUPERSEDED[3].fetch_add(1, Relaxed);
+            }
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), None));
@@ -4677,6 +4694,14 @@ pub(crate) fn let_go_idle() {
         }
         FROM.store(if looked == PART { next } else { 0 }, Relaxed);
     }
+    // Then, whatever the card's use and the PC's: copies of placed textures
+    // a texture of another shape took the address of, once nothing holds
+    // them (`DARNER_TEXTURE_SUPERSEDED`).
+    if superseded_on() {
+        let (gone, gone_bytes) = let_go_superseded(&all);
+        went += gone;
+        bytes += gone_bytes;
+    }
     let began = std::time::Instant::now();
     const PART: usize = 8192;
     const MAX_SWEEP_US: u128 = 4_000;
@@ -6094,6 +6119,203 @@ fn streamed_out_candidate(placed: bool, fills: bool, used: u64, idle: bool, host
     placed && fills && used != 0 && idle && !host_wrote
 }
 
+/// `DARNER_TEXTURE_SUPERSEDED=1` (off unless set, until a run checks it):
+/// placed textures are kept by address and description
+/// ([`PLACED_TEXTURES`]), and when the title reused an address for a texture
+/// of another description the older one's host copy stayed. Its memory is
+/// mapped (the new texture lives there), so the sweep under the PC's memory
+/// pressure and the pass over streamed-out textures passed it by, and only
+/// the card's rule let it go, after up to ten minutes (a 32 GB PC driving:
+/// 10.7 GB of copies). With the switch such a copy is superseded
+/// ([`supersede_at`]) and goes once nothing holds it ([`let_go_superseded`]).
+#[cfg(windows)]
+fn superseded_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DARNER_TEXTURE_SUPERSEDED"))
+}
+
+/// A superseded copy goes once nothing asked for it this long (and for
+/// [`let_go_idle`]'s frames).
+const SUPERSEDED_IDLE_GONE_MS: u64 = 2_000;
+
+/// A superseded copy let go and made again this soon was let go too soon.
+const SUPERSEDED_BACK_MS: u64 = 10_000;
+
+/// Placed textures marked superseded ([`supersede_at`]) that
+/// [`let_go_superseded`] is to look at: a copy held or used lately waits
+/// here for the next look.
+#[cfg(windows)]
+static SUPERSEDED_DUE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Since the start: placed textures marked superseded, host copies let go as
+/// superseded, their bytes, of those made again within [`SUPERSEDED_BACK_MS`],
+/// and made again at all.
+pub(crate) static PLACED_SUPERSEDED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Superseded copies left waiting by the last look (held, or used lately).
+static SUPERSEDED_WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether two placed textures' descriptions (as words) are of another
+/// shape: width (words 4 and 5), height (6) or layers (the low half of 7).
+/// Two of one shape at one address are taken as views of one texture (the
+/// same blocks in another format, fewer levels: [`placed_twins`]), not as one
+/// in the other's place.
+fn other_shape(a: &[u32; 14], b: &[u32; 14]) -> bool {
+    (a[4], a[5], a[6], a[7] & 0xFFFF) != (b[4], b[5], b[6], b[7] & 0xFFFF)
+}
+
+/// What [`let_go_superseded`] does with a texture it was told of, before its
+/// lock: look at its copy now, leave it for a later look, or let it out of
+/// the list (its own again, no copy, or contents the host wrote).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SupersededLook {
+    Now,
+    Later,
+    Out,
+}
+
+/// [`SupersededLook`] by the texture's state: whether it is still
+/// superseded, when it was last asked for (`used`, 0: no copy), whether the
+/// title fills it and the host never wrote it, and whether `used` lies
+/// [`SUPERSEDED_IDLE_GONE_MS`] back.
+fn superseded_look(superseded: bool, used: u64, fills: bool, host_wrote: bool, idle: bool) -> SupersededLook {
+    if !superseded || used == 0 || !fills || host_wrote {
+        SupersededLook::Out
+    } else if idle {
+        SupersededLook::Now
+    } else {
+        SupersededLook::Later
+    }
+}
+
+/// Marks the placed textures at `address` of another shape than `desc`
+/// ([`other_shape`]) superseded, all but `current`: the title keeps another
+/// texture there now. Under [`PLACED_TEXTURES`]' lock (`map`).
+#[cfg(windows)]
+fn supersede_at(
+    map: &std::collections::BTreeMap<(u64, [u32; 14]), usize>,
+    address: u64,
+    desc: &[u32; 14],
+    current: usize,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let marked: Vec<usize> = map
+        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .filter(|&((_, k), &r)| r != current && other_shape(k, desc))
+        .map(|(_, &r)| r)
+        .filter(|&r| !resource(r as This).host.superseded.swap(true, Relaxed))
+        .collect();
+    if !marked.is_empty() {
+        PLACED_SUPERSEDED[0].fetch_add(marked.len() as u64, Relaxed);
+        SUPERSEDED_DUE.lock().unwrap_or_else(|e| e.into_inner()).extend(marked);
+    }
+}
+
+/// Lets go of the host copies of superseded placed textures ([`supersede_at`])
+/// whatever the card's use and the PC's, when nothing holds them (no list,
+/// no slot: as [`let_go_idle`] asks), nothing asked for them for
+/// [`SUPERSEDED_IDLE_GONE_MS`], the title fills them, and the host never wrote
+/// them (their contents would be the host's alone). How many went and their
+/// bytes. `all`: the table of textures, its lock held.
+///
+/// The resource and its entry in [`PLACED_TEXTURES`] stay: slots and lists
+/// name the resource by its address (a slot the title wrote earlier is made
+/// again from it, `crate::descriptor::texture_made`), so it cannot be freed,
+/// and without its entry a view of that address and description would make a
+/// second one. Its copy is made again on its next use, which makes it its
+/// own again.
+#[cfg(windows)]
+fn let_go_superseded(all: &std::collections::BTreeSet<usize>) -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_FRAMES: u64 = 4;
+    let mut due = std::mem::take(&mut *SUPERSEDED_DUE.lock().unwrap_or_else(|e| e.into_inner()));
+    due.sort_unstable();
+    due.dedup();
+    let (mut went, mut bytes) = (0u64, 0u64);
+    let mut later = Vec::new();
+    for at in due {
+        // Only a texture alive (placed ones are kept for the run).
+        if !all.contains(&at) {
+            continue;
+        }
+        // SAFETY: in the table, whose lock the caller holds (`Drop for Resource`).
+        let r = unsafe { &*(at as *const Resource) };
+        let used = r.host.used.load(Relaxed);
+        match superseded_look(
+            r.host.superseded.load(Relaxed),
+            used,
+            fills(&r.desc),
+            crate::texture::host_wrote(at),
+            crate::host::long_ago(used, SUPERSEDED_IDLE_GONE_MS, IDLE_FRAMES),
+        ) {
+            SupersededLook::Out => continue,
+            SupersededLook::Later => {
+                later.push(at);
+                continue;
+            }
+            SupersededLook::Now => {}
+        }
+        let gone = {
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let free = made.as_ref().is_some_and(|(host, _)| {
+                crate::host::long_ago(r.host.used.load(Relaxed), SUPERSEDED_IDLE_GONE_MS, IDLE_FRAMES)
+                    && std::sync::Arc::strong_count(host) == 1
+                    && crate::host::references(&host.texture) == 1
+            });
+            if free {
+                // As in `let_go_idle`: the staging state goes with it, and
+                // the looks pass it by until a use makes it again.
+                crate::texture::unstage(at as This);
+                r.host.wanted.store(u32::MAX, Relaxed);
+                r.host.used.store(0, Relaxed);
+                made.take()
+            } else {
+                None
+            }
+        };
+        let Some((host, _)) = gone else {
+            later.push(at);
+            continue;
+        };
+        if crate::pagemap::on() {
+            pagemap_host(r, false);
+        }
+        r.host.gone.store(true, Relaxed);
+        r.host.superseded_gone.store(crate::host::moment().max(1), Relaxed);
+        KINDS[2].fetch_add(1, Relaxed);
+        KINDS[3].fetch_add(host.bytes, Relaxed);
+        PLACED_SUPERSEDED[1].fetch_add(1, Relaxed);
+        PLACED_SUPERSEDED[2].fetch_add(host.bytes, Relaxed);
+        went += 1;
+        bytes += host.bytes;
+        crate::host::retire(host);
+    }
+    SUPERSEDED_WAITING.store(later.len() as u64, Relaxed);
+    if !later.is_empty() {
+        SUPERSEDED_DUE.lock().unwrap_or_else(|e| e.into_inner()).extend(later);
+    }
+    (went, bytes)
+}
+
+/// The superseded copies' line for the log: `None` with the switch off.
+#[cfg(windows)]
+pub(crate) fn superseded_line() -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !superseded_on() {
+        return None;
+    }
+    let [marked, gone, bytes, back_soon, back] = PLACED_SUPERSEDED.each_ref().map(|n| n.load(Relaxed));
+    Some(format!(
+        "placed textures superseded at their address by a texture of another shape (DARNER_TEXTURE_SUPERSEDED), since the \
+         start: {marked} marked, {gone} host copies let go ({} MB), {back_soon} of them made again within {} s ({back} in all); \
+         {} superseded copies waiting now (a list or a slot holds them, or they were used within {} s)",
+        bytes >> 20,
+        SUPERSEDED_BACK_MS / 1000,
+        SUPERSEDED_WAITING.load(Relaxed),
+        SUPERSEDED_IDLE_GONE_MS / 1000,
+    ))
+}
+
 /// Since the start, of the sweeps that had a limit (the card over its
 /// line, [`crate::host::vram_keep_below`]): how many, the bytes they were to
 /// let go, the bytes they let go, and the copies old enough they looked at.
@@ -7270,6 +7492,8 @@ fn hand_out_resource(
             used: std::sync::atomic::AtomicU64::new(0),
             creation: std::sync::atomic::AtomicU8::new(0),
             gone: std::sync::atomic::AtomicBool::new(false),
+            superseded: std::sync::atomic::AtomicBool::new(false),
+            superseded_gone: std::sync::atomic::AtomicU64::new(0),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
@@ -7953,6 +8177,11 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         }
     }
     if let Some(&r) = map.get(&(address, *desc)) {
+        // Asked for again after a texture of another shape took its address:
+        // its own again, and the others there superseded.
+        if superseded_on() && resource(r as This).host.superseded.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            supersede_at(&map, address, desc, r);
+        }
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -7974,6 +8203,11 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    // Those placed there before of another shape: the title keeps this one
+    // there now (`DARNER_TEXTURE_SUPERSEDED`).
+    if superseded_on() {
+        supersede_at(&map, address, desc, out as usize);
+    }
     tracing::debug!(
         address = format_args!("{address:#x}"),
         width = d.width,
@@ -10274,6 +10508,52 @@ float4 lit() : SV_Target { return 1.0; }
         // Never asked for (no copy made yet) or asked for lately.
         assert!(!streamed_out_candidate(true, true, 0, true, false));
         assert!(!streamed_out_candidate(true, true, 7, false, false));
+    }
+
+    /// A placed texture is superseded by one of another width, height or
+    /// layers at its address; another format of the same blocks or fewer
+    /// levels is a view of the same texture (`placed_twins`), not one in its
+    /// place, and words outside the shape (alignment, format, flags, the
+    /// filler) do not count.
+    #[test]
+    fn a_texture_of_another_shape_supersedes_one_at_its_address() {
+        // Dimension, filler, alignment, width (two words), height, layers
+        // and levels, format, samples, layout, flags, filler.
+        let bc7 = [3, 0, 0x10000, 0, 256, 0, 256, 9 << 16 | 1, 98, 1, 0, 0, 0, 0];
+        let mut bc3 = bc7;
+        bc3[8] = 77;
+        bc3[7] = 11 << 16 | 1;
+        bc3[2] = 0;
+        bc3[13] = 0xdead;
+        assert!(!other_shape(&bc7, &bc3));
+        let mut wider = bc7;
+        wider[4] = 512;
+        assert!(other_shape(&bc7, &wider));
+        let mut huge = bc7;
+        huge[5] = 1;
+        assert!(other_shape(&bc7, &huge));
+        let mut taller = bc7;
+        taller[6] = 128;
+        assert!(other_shape(&bc7, &taller));
+        let mut layers = bc7;
+        layers[7] = 9 << 16 | 6;
+        assert!(other_shape(&bc7, &layers));
+    }
+
+    /// A superseded copy is looked at once idle; one asked for lately waits;
+    /// one its own again, without a copy, written by the host or not filled
+    /// by the title leaves the list.
+    #[test]
+    fn a_superseded_copy_goes_once_idle_and_its_own_again_leaves_the_list() {
+        use SupersededLook::{Later, Now, Out};
+        assert_eq!(superseded_look(true, 7, true, false, true), Now);
+        assert_eq!(superseded_look(true, 7, true, false, false), Later);
+        assert_eq!(superseded_look(false, 7, true, false, true), Out);
+        assert_eq!(superseded_look(true, 0, true, false, true), Out);
+        assert_eq!(superseded_look(true, 7, false, false, true), Out);
+        assert_eq!(superseded_look(true, 7, true, true, true), Out);
+        assert_eq!(SUPERSEDED_IDLE_GONE_MS, 2_000);
+        assert_eq!(SUPERSEDED_BACK_MS, 10_000);
     }
 
     #[test]

@@ -192,6 +192,11 @@ const SETTINGS_CAVE_LEN: usize = 59;
 /// then the three settings as Series S has them, with a 2560x1440 output, and
 /// the jump back after the patched site.
 fn settings_cave_bytes() -> Result<Vec<u8>> {
+    settings_cave_bytes_for((width(), height()))
+}
+
+/// [`settings_cave_bytes`] with an output of `output`.
+fn settings_cave_bytes_for(output: (u32, u32)) -> Result<Vec<u8>> {
     let pair = |w: u32, h: u32| (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
     let mut cave = Vec::with_capacity(SETTINGS_CAVE_LEN);
     cave.extend_from_slice(&[0xc5, 0xfe, 0x7f, 0x86, 0x38, 0x06, 0, 0]); // vmovdqu [rsi+0x638], ymm0
@@ -200,7 +205,7 @@ fn settings_cave_bytes() -> Result<Vec<u8>> {
     cave.extend_from_slice(&pair(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT));
     cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0, 0]); // mov [rsi+0x63c], rax
     cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, output size
-    cave.extend_from_slice(&pair(width(), height()));
+    cave.extend_from_slice(&pair(output.0, output.1));
     cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0, 0]); // mov [rsi+0x654], rax
     cave.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
     let back = i64::from(SETTINGS_COPY) + SETTINGS_COPY_LEN as i64 - (i64::from(SETTINGS_CAVE) + cave.len() as i64 + 5);
@@ -304,6 +309,54 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool, series_s: b
     // The Settings preview panels' viewport (`0x58048D4`) loads the legacy
     // UI size, which is right with the legacy flag set: left stock.
     Ok((render_width, render_height))
+}
+
+/// The Series S output of [`prepare_series_s_720p`].
+pub(super) const S_720P: (u32, u32) = (1280, 720);
+
+/// `DARNER_SERIES_S_720P=1` (off by default): Series S with a 1280x720 output
+/// instead of its 1920x1080 one ([`prepare_series_s_720p`]).
+pub(super) fn series_s_720p_asked() -> bool {
+    series_s_720p_for(std::env::var("DARNER_SERIES_S_720P").ok().as_deref())
+}
+
+/// [`series_s_720p_asked`] for a switch value: only `1` asks.
+fn series_s_720p_for(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+/// Patches a Series S `image` for a 1280x720 output ([`S_720P`]): the three
+/// video settings as Series S's preset has them (legacy UI flag 1, legacy UI
+/// size 3840x2160) with the output 1280x720, written by the cave the 1440p
+/// output uses ([`settings_cave_bytes_for`]), and the Series S UI pool sized
+/// for two 1280x720 targets ([`ui_pool_bytes`]: 0x4800000, 72 MiB, from the
+/// stock 82 MiB for 1920x1080 ones). The pool must leave at most 0x1FFFFF over
+/// or the title stops at its assert (`int3` at `0x247AF2D`); the stock pool
+/// with 720p targets would leave 10.75 MiB.
+///
+/// Every place is checked against its stock bytes (their BLAKE3 hashes, or the
+/// stock pool instruction) before any is written: on a mismatch nothing is
+/// written and the start goes on with the stock 1920x1080 output.
+///
+/// Why: on a 4 GB card the world's targets alone held 1,040-1,140 MB (RTX 3050
+/// Laptop, 2026-12-04), and the output-sized ones, DLSS's output and frame
+/// generation's work all scale with the output's pixels (0.44 of 1080p's).
+pub(super) fn prepare_series_s_720p(image: &mut PreparedImage) -> Result<()> {
+    ensure!(
+        allow_modded() || image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "720p output is only known for the retail build {RETAIL_BUILD} (set {ALLOW_MODDED_ENV}=1 to allow a modded copy)"
+    );
+    let pool_size = ui_pool_bytes(S_720P)?;
+    let code = settings_cave_bytes_for(S_720P)?;
+    let copy = settings_copy_bytes()?;
+    // Checked, all of them, before anything is written.
+    ensure!(*field::<5>(image, UI_POOL_S)? == [0xb8, 0, 0, 0x20, 5], "unexpected Series S UI pool size");
+    ensure!(same(&field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)?[..], STOCK_SETTINGS_COPY), "unexpected settings copy");
+    ensure!(field::<SETTINGS_CAVE_LEN>(image, SETTINGS_CAVE)?.iter().all(|b| *b == 0xcc), "settings cave is not free padding");
+    field::<5>(image, UI_POOL_S)?[1..].copy_from_slice(&pool_size.to_le_bytes());
+    field::<SETTINGS_CAVE_LEN>(image, SETTINGS_CAVE)?[..code.len()].copy_from_slice(&code);
+    *field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)? = copy;
+    Ok(())
 }
 
 /// The title's renderer selection: `mov eax, 6; cmovne eax, ecx` (the
@@ -456,6 +509,84 @@ mod tests {
         assert_eq!(ui_pool_s_bytes(DEFAULT).unwrap(), 0x5e0_0000);
         assert_eq!(ui_pool_s_bytes((3440, 1440)).unwrap(), 0x5e0_0000);
         assert_eq!(ui_pool_s_bytes((3840, 2160)).unwrap(), 0x800_0000);
+    }
+
+    #[test]
+    fn series_s_720p_is_off_unless_asked_for_with_1() {
+        assert!(!series_s_720p_for(None), "off by default");
+        assert!(series_s_720p_for(Some("1")));
+        assert!(series_s_720p_for(Some(" 1 ")));
+        assert!(!series_s_720p_for(Some("0")));
+        assert!(!series_s_720p_for(Some("on")));
+    }
+
+    #[test]
+    fn the_720p_pool_holds_two_legacy_surfaces_and_two_720p_targets_within_the_assert() {
+        // Stock Series S: two 3840x2160 legacy surfaces and two 1920x1080 targets, 82 MiB.
+        assert_eq!(ui_pool_bytes((1920, 1080)).unwrap(), 0x520_0000);
+        let pool = ui_pool_bytes(S_720P).unwrap();
+        assert_eq!(pool, 0x480_0000, "72 MiB");
+        // What the surfaces take, unrounded: the title asserts that at most 0x1FFFFF is left.
+        let used = ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT).unwrap() * 2
+            + ui_surface_bytes(S_720P.0, S_720P.1).unwrap() * 2;
+        assert!(u64::from(pool) >= used && u64::from(pool) - used <= 0x1F_FFFF, "left over: {:#x}", u64::from(pool) - used);
+        // The stock pool would leave too much over at 720p: the assert's case.
+        assert!(0x520_0000 - used > 0x1F_FFFF);
+    }
+
+    #[test]
+    fn the_720p_cave_writes_a_1280x720_output_and_fits() {
+        let code = settings_cave_bytes_for(S_720P).unwrap();
+        assert!(code.len() <= SETTINGS_CAVE_LEN);
+        let pair = |w: u32, h: u32| (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
+        let output = pair(1280, 720);
+        assert!(code.windows(8).any(|w| w == output), "the output size is in the cave");
+        assert!(code.windows(8).any(|w| w == pair(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)), "the legacy UI size stays 3840x2160");
+        // Only the output size differs from the 1440p cave.
+        let other = settings_cave_bytes_for(DEFAULT).unwrap();
+        assert_eq!(code.len(), other.len());
+        assert_eq!(code.iter().zip(&other).filter(|(a, b)| a != b).count(), output.iter().zip(pair(DEFAULT.0, DEFAULT.1).iter()).filter(|(a, b)| a != b).count());
+    }
+
+    #[test]
+    fn patches_the_retail_image_for_a_720p_series_s_output() {
+        let Some(path) = std::env::var_os("DARNER_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let mut image = darner_loader::prepare(&bytes).unwrap();
+        prepare_series_s_720p(&mut image).unwrap();
+        assert_eq!(*field::<5>(&mut image, UI_POOL_S).unwrap(), [0xb8, 0x00, 0x00, 0x80, 0x04]);
+        assert_eq!(*field::<SETTINGS_COPY_LEN>(&mut image, SETTINGS_COPY).unwrap(), settings_copy_bytes().unwrap());
+        let code = settings_cave_bytes_for(S_720P).unwrap();
+        let cave = *field::<SETTINGS_CAVE_LEN>(&mut image, SETTINGS_CAVE).unwrap();
+        assert_eq!(cave[..code.len()], code[..]);
+        assert!(cave[code.len()..].iter().all(|b| *b == 0xcc), "the rest of the cave stays padding");
+        // The Series X pool, the SDR mode and the temporal scale are not touched.
+        assert_eq!(*field::<5>(&mut image, UI_POOL).unwrap(), [0xb9, 0, 0, 0, 4]);
+        assert!(same(&field::<16>(&mut image, SDR_MODE).unwrap()[..], STOCK_SDR_MODE));
+        assert_eq!(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap(), (2.0f32 / 3.0).to_le_bytes());
+    }
+
+    #[test]
+    fn a_changed_copy_is_left_whole_by_the_720p_patch() {
+        let Some(path) = std::env::var_os("DARNER_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        // A copy whose settings copy is already changed: refused, and not one byte written,
+        // the pool's included (it is checked first and written last).
+        let mut image = darner_loader::prepare(&bytes).unwrap();
+        field::<SETTINGS_COPY_LEN>(&mut image, SETTINGS_COPY).unwrap()[3] ^= 0xff;
+        let before = image.bytes.clone();
+        assert!(prepare_series_s_720p(&mut image).is_err());
+        assert!(image.bytes == before, "nothing written on a mismatch");
+        // Patched once already: the second time finds no stock bytes and writes nothing.
+        let mut image = darner_loader::prepare(&bytes).unwrap();
+        prepare_series_s_720p(&mut image).unwrap();
+        let once = image.bytes.clone();
+        assert!(prepare_series_s_720p(&mut image).is_err());
+        assert!(image.bytes == once);
     }
 
     #[test]

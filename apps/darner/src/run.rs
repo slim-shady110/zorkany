@@ -514,6 +514,27 @@ pub fn run(
     // patched image goes to a folder of its own, beside the stock one.
     let render_1080p = std::env::var("DARNER_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("DARNER_NATIVE_1440P").as_deref() == Ok("1");
+    // Series S with a 1280x720 output (`DARNER_SERIES_S_720P=1`, off by default:
+    // `native_1440p::prepare_series_s_720p`); not with a larger output asked for. On any
+    // place that is not stock nothing is written and the game's 1920x1080 stays.
+    let series_s_720p = matches!(console, Console::SeriesS) && native_1440p::series_s_720p_asked() && {
+        if native_1440p {
+            println!("display        DARNER_SERIES_S_720P left out: DARNER_NATIVE_1440P / DARNER_RENDER_1080P asks for a larger output");
+            false
+        } else {
+            match native_1440p::prepare_series_s_720p(&mut prepared) {
+                Ok(()) => {
+                    let (w, h) = native_1440p::S_720P;
+                    println!("display        Series S at a {w}x{h} output (DARNER_SERIES_S_720P=1): its UI pool sized for {w}x{h} targets");
+                    true
+                }
+                Err(e) => {
+                    println!("display        DARNER_SERIES_S_720P left out: {e:#}; the game's 1920x1080 stays");
+                    false
+                }
+            }
+        }
+    };
     let images = if native_1440p {
         // Series S: its UI pool grown as well (`native_1440p::prepare`).
         let series_s = matches!(console, Console::SeriesS);
@@ -586,6 +607,13 @@ pub fn run(
         }
     } else {
         cfg.cache_subdir("images")?
+    };
+    // The 720p copy in a folder of its own, beside the 1080p one of the same kind.
+    let images = if series_s_720p {
+        let leaf = images.file_name().and_then(|n| n.to_str()).unwrap_or("images").to_owned();
+        cfg.cache_subdir(&if leaf == "images" { "images/series-s-720p".to_owned() } else { format!("images/{leaf}-s720p") })?
+    } else {
+        images
     };
     // Room for a full-size scene on Series X, or for a larger output on
     // Series S (`heap_budget`): the title's render-target heap (both) and its

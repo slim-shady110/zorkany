@@ -6128,10 +6128,35 @@ fn streamed_out_candidate(placed: bool, fills: bool, used: u64, idle: bool, host
 /// the card's rule let it go, after up to ten minutes (a 32 GB PC driving:
 /// 10.7 GB of copies). With the switch such a copy is superseded
 /// ([`supersede_at`]) and goes once nothing holds it ([`let_go_superseded`]).
+///
+/// Unset, on for a 4 GB card ([`superseded_for`]). Before the host is made
+/// the card is not known: the switch alone decides, and nothing is kept.
 #[cfg(windows)]
 fn superseded_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DARNER_TEXTURE_SUPERSEDED"))
+    if let Some(on) = ON.get() {
+        return *on;
+    }
+    let raw = std::env::var("DARNER_TEXTURE_SUPERSEDED").ok();
+    let Some(small_card) = crate::host::small_card_4gb_known() else {
+        return superseded_for(raw.as_deref(), false);
+    };
+    *ON.get_or_init(|| superseded_for(raw.as_deref(), small_card))
+}
+
+/// `DARNER_TEXTURE_SUPERSEDED` from its value and the card: set, on unless
+/// `0`; unset, on for a 4 GB card (`small_card`) and off for the others.
+///
+/// Why: on an RTX 3050 Laptop (4 GB, 24 GB of RAM, the PC's commit charge
+/// near its limit) 11.5 min in the world let go 8,675 host copies (590 MB),
+/// 340 of them made again within 10 s, with no new warning (log 183323,
+/// 2026-12-04, with `DARNER_SEND_MOST_MB=256`).
+#[cfg(any(windows, test))]
+fn superseded_for(value: Option<&str>, small_card: bool) -> bool {
+    match value.map(str::trim) {
+        Some("") | None => small_card,
+        Some(v) => v != "0",
+    }
 }
 
 /// A superseded copy goes once nothing asked for it this long (and for
@@ -6552,6 +6577,16 @@ mod card_ledger_target_tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn a_4gb_card_lets_superseded_copies_go_unless_switched_off() {
+        assert!(superseded_for(None, true));
+        assert!(superseded_for(Some(" "), true));
+        assert!(!superseded_for(None, false));
+        assert!(!superseded_for(Some("0"), true));
+        assert!(!superseded_for(Some(" 0 "), true));
+        assert!(superseded_for(Some("1"), false));
+    }
 
     #[test]
     fn the_union_counts_overlapping_title_memory_once() {

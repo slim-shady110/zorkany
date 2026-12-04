@@ -673,6 +673,12 @@ pub(crate) fn small_card_4gb(budget: u64) -> bool {
     budget > 0 && budget < SMALL_CARD_4GB_BUDGET
 }
 
+/// Whether the host's adapter is a 4 GB-class discrete GPU, once the host is
+/// made; `None` before, so a default read once is not decided without it.
+pub(crate) fn small_card_4gb_known() -> Option<bool> {
+    host_made().map(|h| h.video_memory().is_some_and(|[budget, ..]| small_card_4gb(budget)))
+}
+
 /// Whether the active host adapter is a 4 GB-class discrete GPU.
 pub(crate) fn small_card_4gb_now() -> bool {
     host_made()

@@ -574,10 +574,21 @@ fn made_for(size: u64) -> u64 {
 /// take (`DARNER_SEND_ONEPASS`, [`onepass`]) is not cut, its memory being
 /// had before the refreshes write into it; where it falls back to
 /// [`take_two`], that is.
+///
+/// Unset, a 4 GB card has a most of [`SMALL_CARD_MOST_MIB`] ([`most_for`]).
+/// Before the host is made the card is not known: the switch alone decides,
+/// and nothing is kept.
 fn most() -> Option<u64> {
     static MOST: OnceLock<Option<u64>> = OnceLock::new();
+    if let Some(most) = MOST.get() {
+        return *most;
+    }
+    let raw = std::env::var("DARNER_SEND_MOST_MB").ok();
+    let Some(small_card) = super::small_card_4gb_known() else {
+        return most_from(raw.as_deref());
+    };
     *MOST.get_or_init(|| {
-        let most = most_from(std::env::var("DARNER_SEND_MOST_MB").ok().as_deref());
+        let most = most_for(raw.as_deref(), small_card);
         if let Some(budget) = most {
             tracing::info!(
                 budget_mib = budget >> 20,
@@ -587,6 +598,27 @@ fn most() -> Option<u64> {
         }
         most
     })
+}
+
+/// The most of a 4 GB card when `DARNER_SEND_MOST_MB` is unset.
+///
+/// Why: on an RTX 3050 Laptop (4 GB) with 24 GB of RAM the PC's commit charge
+/// stood at 37.6-40.1 GB of a 42.3 GB limit in the world. At 256 (with
+/// `DARNER_TEXTURE_SUPERSEDED`), frame generation off, 11.5 min in the world:
+/// 11.2 fps average against 9.9 without, 49.8 ms preparing against 61.9, the
+/// game's committed memory 16.5 GB against 17.7 (logs 183323 and 181334,
+/// 2026-12-04).
+const SMALL_CARD_MOST_MIB: u64 = 256;
+
+/// [`most`] from the switch's value and the card: set, as [`most_from`] reads
+/// it (`0`: no most); unset, [`SMALL_CARD_MOST_MIB`] on a 4 GB card
+/// (`small_card`) and no most on the others, as before.
+fn most_for(value: Option<&str>, small_card: bool) -> Option<u64> {
+    match value {
+        Some(v) if !v.trim().is_empty() => most_from(Some(v)),
+        _ if small_card => most_from(Some(&SMALL_CARD_MOST_MIB.to_string())),
+        _ => None,
+    }
 }
 
 /// [`most`] from the switch's value: the MiB count (at least [`LEAST`]'s),
@@ -2177,6 +2209,13 @@ mod tests {
         // Past `BIG`, made at its own size.
         assert_eq!(most_from(Some("300")), Some(300 * MIB));
         assert!(most_from(Some("18446744073709551615")).is_some());
+        // Unset: 256 MiB on a 4 GB card, none on the others; set, the value wins.
+        assert_eq!(most_for(None, true), Some(256 * MIB));
+        assert_eq!(most_for(Some(" "), true), Some(256 * MIB));
+        assert_eq!(most_for(None, false), None);
+        assert_eq!(most_for(Some("0"), true), None);
+        assert_eq!(most_for(Some("100"), true), Some(64 * MIB));
+        assert_eq!(most_for(Some("512"), false), Some(512 * MIB));
         let mut most = LEAST;
         while most <= 4 * GIB {
             let budget = budget(most);

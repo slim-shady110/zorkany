@@ -4444,7 +4444,19 @@ impl State {
                 crate::host::small_card_4gb_now(),
             )
         });
-        let pressured = crate::residency::pressured();
+        // The pressure the catch-up stops for ([`catchup_pressured_for`]).
+        static CATCHUP_PRESSURE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let commit_only = *CATCHUP_PRESSURE.get_or_init(|| {
+            catchup_commit_only_for(
+                std::env::var("DARNER_CATCHUP_PRESSURE").ok().as_deref(),
+                crate::host::small_card_4gb_now(),
+            )
+        });
+        let pressured = if commit_only == Some(true) {
+            crate::residency::texture_pressured()
+        } else {
+            crate::residency::pressured()
+        };
         let vram_budget = memory.map(|[budget, ..]| budget);
         // With `DARNER_DUE_INDEX=1` and `DARNER_TEXSPK_PASS_MS` set, skip the
         // queue prep and due snapshot when this frame's pass time ceiling is
@@ -8772,6 +8784,32 @@ fn catchup_full_for(raw: Option<&str>, small_card: bool) -> bool {
     }
 }
 
+/// Whether the texture pass's catch-up stops for commit pressure alone
+/// (`crate::residency::texture_pressured`) rather than for the host's memory
+/// pressure, which also follows free physical memory (`residency::pressured`):
+/// `DARNER_CATCHUP_PRESSURE=commit` or `physical`; unset, commit alone on a
+/// 4 GB card (`small_card`), the host's pressure on the others, as before.
+/// `None` stands for "as before" (the host's pressure).
+///
+/// Why: the host's pressure comes on at 3 GB of free physical memory and goes
+/// at 5 GB. A 24 GB PC running the world on a 4 GB card never had 5 GB free
+/// (207-3,437 MB, with 8.4-10.8 GB left to commit; RTX 3050 Laptop,
+/// 2026-12-04, logs 040559 and 041225), so it came on early in the world and
+/// stayed: the catch-up never ran, also with [`catchup_full_for`] on, and a
+/// new area's slots waited (1,988-2,082 due on average, up to 7,943, the oldest
+/// 10,681-12,966 frames) showing the textures they had shown before. Texture
+/// prefetch follows commit alone for the same reason ([`texture_pressured`]'s
+/// note); the catch-up's staging held 17-42 MB.
+///
+/// [`texture_pressured`]: crate::residency::texture_pressured
+fn catchup_commit_only_for(raw: Option<&str>, small_card: bool) -> Option<bool> {
+    match raw.map(str::trim) {
+        Some("commit") => Some(true),
+        Some("physical") => None,
+        _ => small_card.then_some(true),
+    }
+}
+
 /// The milliseconds a frame's runs of the pass over textures picked by index
 /// take together at most (`DARNER_TEXSPK_PASS_MS=<n>`, 1 to 1000; unset or
 /// 0: each run within `DARNER_TEXTURE_STAGE_MS` alone, as before). The
@@ -8871,6 +8909,16 @@ mod tests {
         assert!(catchup_full_for(Some("1"), false));
         assert!(!catchup_full_for(Some("0"), true), "an explicit 0 wins on a 4 GB card");
         assert!(!catchup_full_for(Some("yes"), true), "only 1 turns it on");
+    }
+
+    #[test]
+    fn a_4gb_card_catches_up_unless_commit_is_short_not_free_ram() {
+        use super::catchup_commit_only_for;
+        assert_eq!(catchup_commit_only_for(None, true), Some(true), "4 GB card, unset: commit alone");
+        assert_eq!(catchup_commit_only_for(None, false), None, "other cards, unset: as before");
+        assert_eq!(catchup_commit_only_for(Some("commit"), false), Some(true));
+        assert_eq!(catchup_commit_only_for(Some(" physical "), true), None, "physical: as before");
+        assert_eq!(catchup_commit_only_for(Some("other"), true), Some(true), "not a known word: the default");
     }
 
     #[test]

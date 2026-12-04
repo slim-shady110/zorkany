@@ -21231,8 +21231,17 @@ impl Host {
     /// Transient/scratch device-local UAV buffer kept at normal residency
     /// priority so short-lived scratch allocations do not trigger
     /// `SetResidencyPriority` or compete with persistent card buffers.
+    ///
+    /// `DARNER_SCRATCH_HIGH=1` (off by default) gives them `HIGH` again, as
+    /// before aa4e897f: an A/B switch. These buffers include `HostList`'s
+    /// placed constants (`host::uav_pool`), which shaders read every dispatch.
+    /// In the first run with aa4e897f (RTX 3050 Laptop 4 GB, card over its
+    /// budget) the `bvh_skinning` compute passes went from 0.91 to 12.4-14.5 ms
+    /// a list while their emitted DXIL changed only by ~20 joined loads of
+    /// ~200 (offline diff, 2026-12-04): constants demoted to system memory and
+    /// read across PCIe would look like that, as in #1223. Not yet measured.
     pub(crate) fn uav_buffer_scratch(&self, size: u64) -> Option<ID3D12Resource> {
-        self.uav_buffer_with_priority(size, false)
+        self.uav_buffer_with_priority(size, crate::asked_for!("DARNER_SCRATCH_HIGH"))
     }
 
     fn uav_buffer_with_priority(&self, size: u64, prioritise: bool) -> Option<ID3D12Resource> {

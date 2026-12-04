@@ -4436,9 +4436,14 @@ impl State {
         // 11,000 slots due, the oldest 8,700 frames late: roads not drawn,
         // trees white. Most of those slots bring textures already on the card
         // up to date, which needs no room.
+        // Unset, it is on for a 4 GB card ([`catchup_full_for`]).
         static CATCHUP_FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let catchup_full =
-            *CATCHUP_FULL.get_or_init(|| std::env::var_os("DARNER_TEXTURE_CATCHUP_FULL").is_some_and(|v| v == "1"));
+        let catchup_full = *CATCHUP_FULL.get_or_init(|| {
+            catchup_full_for(
+                std::env::var("DARNER_TEXTURE_CATCHUP_FULL").ok().as_deref(),
+                crate::host::small_card_4gb_now(),
+            )
+        });
         let pressured = crate::residency::pressured();
         let vram_budget = memory.map(|[budget, ..]| budget);
         // With `DARNER_DUE_INDEX=1` and `DARNER_TEXSPK_PASS_MS` set, skip the
@@ -8747,6 +8752,26 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 static PASS_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static PASS_FRAME_NANOS: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the texture pass's catch-up also runs while the card is past its
+/// line (`DARNER_TEXTURE_CATCHUP_FULL`): `1` on, anything else set off; unset,
+/// on for a 4 GB card (`small_card`) and off for the others, as before.
+///
+/// Why: a 4 GB card is past its line for the whole of a run in the world
+/// (RTX 3050 Laptop, 24 GB, frame generation off: 3,627-3,697 MB in use
+/// against a 2,570 MB line, logs 024039 and 024540, 2026-12-04), so the
+/// catch-up never ran and every pass kept the plain budget. Walking into a
+/// new area put 1,182-2,611 slots due at once, and while they waited their
+/// slots showed the texture they had shown before (`DARNER_KEEP_SHOWN=2`,
+/// 327,833 times in one run): objects drawn black. Most of those slots bring
+/// textures already made up to date, which needs no room; textures that do,
+/// past the park's card target, go to its blocks in the PC's memory.
+fn catchup_full_for(raw: Option<&str>, small_card: bool) -> bool {
+    match raw {
+        Some(v) => v.trim() == "1",
+        None => small_card,
+    }
+}
+
 /// The milliseconds a frame's runs of the pass over textures picked by index
 /// take together at most (`DARNER_TEXSPK_PASS_MS=<n>`, 1 to 1000; unset or
 /// 0: each run within `DARNER_TEXTURE_STAGE_MS` alone, as before). The
@@ -8837,6 +8862,16 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{SharedTables, staging_budget_per_frame};
+
+    #[test]
+    fn a_4gb_card_catches_up_past_its_line_unless_told_otherwise() {
+        use super::catchup_full_for;
+        assert!(catchup_full_for(None, true), "4 GB card, unset: on");
+        assert!(!catchup_full_for(None, false), "other cards, unset: off, as before");
+        assert!(catchup_full_for(Some("1"), false));
+        assert!(!catchup_full_for(Some("0"), true), "an explicit 0 wins on a 4 GB card");
+        assert!(!catchup_full_for(Some("yes"), true), "only 1 turns it on");
+    }
 
     #[test]
     fn shared_tables_go_back_with_the_last_list() {

@@ -1592,17 +1592,20 @@ fn window_card_for(size: u64) -> Option<CardSide> {
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        let big_card = host()
-            .and_then(|host| host.video_memory())
-            .is_some_and(|[budget, ..]| budget >= WINDOW_MAPPED_BIG_CARD);
+        let budget = host().and_then(|host| host.video_memory()).map(|[budget, ..]| budget);
+        let big_card = budget.is_some_and(|budget| budget >= WINDOW_MAPPED_BIG_CARD);
         let unset = window_mapped_default(
             crate::residency::shared_is_small(),
             crate::residency::small_host_ram(),
             big_card,
+            budget.is_some_and(crate::host::small_card_4gb),
         );
         std::env::var("DARNER_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(unset) << 20
     })
 }
+
+/// [`window_mapped_default`] on a 4 GB card, in MiB.
+const WINDOW_MAPPED_SMALL_CARD_MB: u64 = 256;
 
 /// The card's own budget from which a host that is neither of the small ones
 /// puts windows in card memory the CPU maps by itself: 16 GB cards (an RTX
@@ -1622,8 +1625,18 @@ const WINDOW_MAPPED_BIG_CARD: u64 = 14 << 30;
 /// card's own 1.9-2.2 GB higher, with the picture unchanged. Other machines
 /// keep them off, as before. An explicit
 /// `DARNER_WINDOWS_BAR_MB` (0 included) decides as before.
-fn window_mapped_default(shared_small: bool, small_ram: bool, big_card: bool) -> u64 {
-    if shared_small {
+///
+/// A 4 GB card ([`crate::host::small_card_4gb`]) gets
+/// [`WINDOW_MAPPED_SMALL_CARD_MB`] whatever the host: with a small host's 3,072
+/// the windows took the card while the world loaded, before the render targets
+/// and card copies came, and stayed: 560 MB of windows beside 513 MB of copies
+/// with frame generation on, the card at 3,680 MB of a 3,367 MB budget
+/// (RTX 3050 Laptop, 24 GB, 2026-12-04, log 023037). With it off the windows
+/// came to 226-252 MB (logs 024039, 024540), which the cap leaves them.
+fn window_mapped_default(shared_small: bool, small_ram: bool, big_card: bool, small_card: bool) -> u64 {
+    if small_card {
+        WINDOW_MAPPED_SMALL_CARD_MB
+    } else if shared_small {
         4096
     } else if small_ram {
         3072
@@ -1640,15 +1653,24 @@ mod window_mapped_default_tests {
 
     #[test]
     fn big_cards_get_windows_in_card_memory_small_hosts_as_before() {
-        // The small hosts, whatever the card: as before.
+        // The small hosts, whatever the card but a 4 GB one: as before.
         for big_card in [false, true] {
-            assert_eq!(window_mapped_default(true, true, big_card), 4096);
-            assert_eq!(window_mapped_default(true, false, big_card), 4096);
-            assert_eq!(window_mapped_default(false, true, big_card), 3072);
+            assert_eq!(window_mapped_default(true, true, big_card, false), 4096);
+            assert_eq!(window_mapped_default(true, false, big_card, false), 4096);
+            assert_eq!(window_mapped_default(false, true, big_card, false), 3072);
         }
         // A bigger host: only with a big card.
-        assert_eq!(window_mapped_default(false, false, true), 4096);
-        assert_eq!(window_mapped_default(false, false, false), 0);
+        assert_eq!(window_mapped_default(false, false, true, false), 4096);
+        assert_eq!(window_mapped_default(false, false, false, false), 0);
+    }
+
+    #[test]
+    fn a_4gb_card_keeps_its_windows_to_256_mb_whatever_the_host() {
+        for (shared_small, small_ram) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert_eq!(window_mapped_default(shared_small, small_ram, false, true), 256);
+        }
+        // Not more than the 226-252 MB the windows came to with frame generation off.
+        assert!(super::WINDOW_MAPPED_SMALL_CARD_MB >= 252);
     }
 
     #[test]

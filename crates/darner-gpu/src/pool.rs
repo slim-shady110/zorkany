@@ -1267,6 +1267,53 @@ pub(crate) fn park_target_less_kept(target: u64, kept: u64) -> u64 {
     target.saturating_sub(kept).max(1024 << 20)
 }
 
+/// The most bytes of texture blocks on a 4 GB card when
+/// `DARNER_TEX_CARD_CEILING_MB` is unset ([`card_texture_ceiling`]).
+const SMALL_CARD_TEXTURE_CEILING: u64 = 448 << 20;
+
+/// The most bytes the card's texture blocks may hold (`DARNER_TEX_CARD_CEILING_MB`;
+/// `0`: no ceiling; unset: [`SMALL_CARD_TEXTURE_CEILING`] on a 4 GB card, none on
+/// others, as before). Past it a texture goes to the park's blocks in the PC's memory,
+/// as past the target.
+///
+/// Why: the target is weighed against the card's whole use, and on a 4 GB card the
+/// textures are placed while the world loads, before the render targets and the card
+/// copies of title buffers come. With frame generation off (target 2,570 MB) they took
+/// 782-801 MB, and with the rest (2,848-2,915 MB besides textures) the card stood at
+/// 3,627-3,697 MB against its 3,367 MB system budget for the whole run (RTX 3050 Laptop,
+/// 24 GB, logs 024039 and 024540, 2026-12-04): Windows then moves card memory of its
+/// choosing into the PC's. At 448 MB the textures and the rest come to about the
+/// budget, and what moves to the PC's memory is textures the park chose.
+fn card_texture_ceiling(memory: Option<[u64; 4]>) -> Option<u64> {
+    static CEILING: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CEILING.get_or_init(|| {
+        let small = memory
+            .map(|[budget, ..]| crate::host::small_card_4gb(budget))
+            .unwrap_or_else(crate::host::small_card_4gb_now);
+        let ceiling = card_texture_ceiling_for(std::env::var("DARNER_TEX_CARD_CEILING_MB").ok().as_deref(), small);
+        if let Some(bytes) = ceiling {
+            tracing::info!(mb = bytes >> 20, "texture park: the card's texture blocks hold at most this (DARNER_TEX_CARD_CEILING_MB; 0: no ceiling)");
+        }
+        ceiling
+    })
+}
+
+/// [`card_texture_ceiling`] for a switch value and whether the card is a 4 GB one.
+fn card_texture_ceiling_for(raw: Option<&str>, small_card: bool) -> Option<u64> {
+    match raw.map(str::trim).and_then(|v| v.parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(mb) => Some(mb << 20),
+        None if small_card => Some(SMALL_CARD_TEXTURE_CEILING),
+        None => None,
+    }
+}
+
+/// The bytes texture blocks may still take on the card under `ceiling`, with
+/// `held` bytes of them there now (`u64::MAX`: no ceiling).
+fn ceiling_left(held: u64, ceiling: Option<u64>) -> u64 {
+    ceiling.map_or(u64::MAX, |c| c.saturating_sub(held))
+}
+
 /// The texture pass's word on card blocks ([`card_may_grow_with`]) and parked
 /// blocks ([`refresh_park_shared_room`]).
 pub(crate) fn park_card_room(room: bool, memory: Option<[u64; 4]>) {
@@ -1284,8 +1331,14 @@ pub(crate) fn park_card_room(room: bool, memory: Option<[u64; 4]>) {
     // card's time went from 38 to 113 ms a frame and the game from 14.8 to 6.7 fps (runs
     // f-base and f-room80, 2026-12-01).
     let target = park_target_less_kept(park_card_target(), crate::shadow::card_room_kept());
-    CARD_ROOM.store(card_may_grow_with(room, memory, target, card_block_bytes), Ordering::Relaxed);
-    CARD_HEADROOM.store(card_headroom(room, memory, target), Ordering::Relaxed);
+    // And under the card's ceiling for texture blocks ([`card_texture_ceiling`]).
+    let [_, _, card_blocks, _] = park_blocks();
+    let ceiling_left = ceiling_left(card_blocks.saturating_mul(card_block_bytes), card_texture_ceiling(memory));
+    CARD_ROOM.store(
+        card_may_grow_with(room, memory, target, card_block_bytes) && ceiling_left >= card_block_bytes,
+        Ordering::Relaxed,
+    );
+    CARD_HEADROOM.store(card_headroom(room, memory, target).min(ceiling_left), Ordering::Relaxed);
     CARD_OVER.store(card_over(memory, target), Ordering::Relaxed);
     refresh_park_shared_room(memory);
 }
@@ -4276,6 +4329,26 @@ mod tests {
         assert!(!park_less_settled(2 * gb, 3 * gb, 2 * gb));
         assert!(park_less_settled(2 * gb, 4 * gb, 2 * gb));
         assert!(!park_less_settled(2 * gb, 9 * gb, 0));
+    }
+
+    #[test]
+    fn a_4gb_card_keeps_its_texture_blocks_under_a_ceiling() {
+        use super::{SMALL_CARD_TEXTURE_CEILING, card_texture_ceiling_for, ceiling_left};
+        const MIB: u64 = 1 << 20;
+        // Unset: 448 MB on a 4 GB card, none on the others, as before.
+        assert_eq!(card_texture_ceiling_for(None, true), Some(448 * MIB));
+        assert_eq!(card_texture_ceiling_for(None, false), None);
+        // Set: that, on any card; 0 turns it off.
+        assert_eq!(card_texture_ceiling_for(Some(" 640 "), false), Some(640 * MIB));
+        assert_eq!(card_texture_ceiling_for(Some("0"), true), None);
+        assert_eq!(card_texture_ceiling_for(Some("lots"), true), Some(448 * MIB), "not a number: the default");
+        // What is left under it.
+        assert_eq!(ceiling_left(0, None), u64::MAX);
+        assert_eq!(ceiling_left(400 * MIB, Some(448 * MIB)), 48 * MIB);
+        assert_eq!(ceiling_left(782 * MIB, Some(448 * MIB)), 0, "already past it: nothing more");
+        // With the rest of a 4 GB card's use besides textures (2,848-2,915 MB with frame
+        // generation off), the ceiling keeps the whole near its 3,367 MB system budget.
+        assert!(2_915 * MIB + SMALL_CARD_TEXTURE_CEILING <= 3_367 * MIB);
     }
 
     #[test]

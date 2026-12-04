@@ -82,9 +82,19 @@ pub const BARRIERS: u32 = 256;
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: every pass including [`WIDE`]
-/// (`511`; `DARNER_SHADER_OPT=447` turns [`WIDE`] off).
-pub const DEFAULT: u32 = ALL;
+/// The passes that run when nothing says which: every pass except [`WIDE`]
+/// (`447`; `DARNER_SHADER_OPT=511` opts into [`WIDE`]).
+///
+/// Why: with [`WIDE`] the default (one run, RTX 3050 Laptop 4 GB), the terrain
+/// mesh program `MS_VS_TransformTerrainNormalTint` (`090efc0cef5eb988`) went
+/// from 2.86 to 5.98 ms a list and `CS_BatchCullMeshlets` (`3b471c122be79b3e`)
+/// from 5.11 to 6.35. An offline diff of their DXIL (2026-12-04) shows [`WIDE`]
+/// is the only difference from before it: in the terrain program 405 one-dword
+/// raw loads became 117 plus 75 four-dword ones, in the cull program 217
+/// became 58 plus 43. Wider loads issued together keep more values live; what
+/// the driver then does with registers is not visible in DXIL. With 447 both
+/// programs are byte for byte what they were.
+pub const DEFAULT: u32 = ALL & !WIDE;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").

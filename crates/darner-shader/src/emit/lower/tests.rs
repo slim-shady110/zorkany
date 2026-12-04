@@ -1668,3 +1668,54 @@ fn mesh_dyn_counts_emits_clamped_dynamic_counts_and_respects_toggle() {
         "non-uniform m0 must fall back to static max counts"
     );
 }
+
+#[test]
+fn raw_buffer_loads_clamp_alignment_to_4_for_arbitrary_first_element() {
+    use super::Lower;
+    use super::super::bitcode::Bin;
+    // Even when a shader-local byte offset is provably 16-byte aligned (0, 32,
+    // or (x << 4) + 16), raw buffer views in `descriptor::host` can start at
+    // any 4-byte `FirstElement`, so `view_dwords` must emit align=4.
+    let code: Vec<u8> = [S_ENDPGM].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: (5 << 1) | (1 << 15),
+            threads: [32, 1, 1],
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, false, 8).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    let bad = std::collections::HashMap::new();
+    let mut l = Lower::new(&parts, &bad);
+    let h = l.s.m.undef(l.s.t.handle);
+    let zero = l.s.m.i32(0);
+    let c16 = l.s.m.i32(16);
+    let c32 = l.s.m.i32(32);
+    let c4 = l.s.m.i32(4);
+    let sh4 = l.s.m.bin(l.cur, Bin::Shl, zero, c4);
+    let dyn16 = l.s.m.bin(l.cur, Bin::Add, sh4, c16);
+    let _ = l.view_dwords(h, zero, 4, None);
+    let _ = l.view_dwords(h, c32, 4, None);
+    let _ = l.view_dwords(h, dyn16, 2, None);
+    let aligns = l.s.m.raw_buffer_load_alignments();
+    assert_eq!(aligns, vec![4, 4, 4], "rawBufferLoad must stay align=4 for 4-byte FirstElement views");
+}

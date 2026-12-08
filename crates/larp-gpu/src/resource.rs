@@ -1356,6 +1356,13 @@ struct Hosted {
     /// copy made after one is filled from its memory. It stays the host's
     /// otherwise.
     locked: std::sync::atomic::AtomicBool,
+    /// Another placed texture of a different shape was placed at the same
+    /// address (`LARP_TEXTURE_SUPERSEDED`): host copy can be retired once idle.
+    superseded: std::sync::atomic::AtomicBool,
+    /// Last `host::now_ms()` when this texture's host copy was used.
+    used_ms: std::sync::atomic::AtomicU64,
+    /// Last `host::now_ms()` when a superseded host copy was retired (0: never).
+    evicted_at_ms: std::sync::atomic::AtomicU64,
     /// The formats the title's own castable list names (device 0x3f8,
     /// [`create_committed3`]): its host copy is made castable to them too
     /// (`crate::formatviews`).
@@ -1677,10 +1684,21 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.desc.dimension == BUFFER {
         return None;
     }
+    if make {
+        r.host.used_ms.store(crate::host::now_ms(), Relaxed);
+    }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
+        }
+        let prev_evicted = r.host.evicted_at_ms.swap(0, Relaxed);
+        if prev_evicted != 0 {
+            r.host.superseded.store(false, Relaxed);
+            PLACED_SUPERSEDED[4].fetch_add(1, Relaxed);
+            if crate::host::now_ms().saturating_sub(prev_evicted) <= SUPERSEDED_BACK_MS {
+                PLACED_SUPERSEDED[3].fetch_add(1, Relaxed);
+            }
         }
         let clear = r
             .host
@@ -2612,6 +2630,9 @@ fn new_resource(
             evented: std::sync::atomic::AtomicBool::new(false),
             host_written: std::sync::atomic::AtomicBool::new(false),
             locked: std::sync::atomic::AtomicBool::new(false),
+            superseded: std::sync::atomic::AtomicBool::new(false),
+            used_ms: std::sync::atomic::AtomicU64::new(0),
+            evicted_at_ms: std::sync::atomic::AtomicU64::new(0),
             casts: casts.into(),
         },
     })
@@ -3382,11 +3403,20 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         static SEEN: std::cell::RefCell<TextureAtCache> =
             std::cell::RefCell::new(TextureAtCache::new(TEXTURE_AT_TLS_MAX));
     }
-    SEEN.with(|s| {
+    let found = SEEN.with(|s| {
         s.borrow_mut()
             .get_or_insert_with(address, key, |a, k| texture_at_table(a, k).map(|p| p as usize))
             .map(|r| r as This)
-    })
+    });
+    if let Some(r) = found
+        && superseded_on()
+        && resource(r).host.superseded.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        resource(r).host.superseded.store(false, std::sync::atomic::Ordering::Relaxed);
+        supersede_at(&map, address, &key, r as usize);
+    }
+    found
 }
 
 /// [`texture_at`] from the shared `PLACED_TEXTURES` table (expects
@@ -3394,6 +3424,14 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
 fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&r) = map.get(&(address, *desc)) {
+        if superseded_on()
+            && resource(r as This)
+                .host
+                .superseded
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            supersede_at(&map, address, desc, r);
+        }
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -3416,6 +3454,9 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    if superseded_on() {
+        supersede_at(&map, address, desc, out as usize);
+    }
     crate::texture::placed_in_host_written(address, desc);
     resource(out)
         .host
@@ -3437,6 +3478,182 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
         }
     }
     Some(out)
+}
+
+/// `LARP_TEXTURE_SUPERSEDED` (default ON under `LARP_AUTO_4GB`, OFF on >= 8 GB
+/// cards; `0`/`off` disables, `1` forces on): retires host copies of placed
+/// textures whose address has been reused for a different shape once idle.
+fn superseded_for(value: Option<&str>, auto_4gb: bool) -> bool {
+    match value.map(str::trim) {
+        Some(v) if !v.is_empty() => {
+            v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        }
+        _ => auto_4gb,
+    }
+}
+
+fn superseded_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = superseded_for(
+            std::env::var("LARP_TEXTURE_SUPERSEDED").ok().as_deref(),
+            crate::host::auto_4gb(),
+        );
+        if on {
+            tracing::info!(
+                "resource: superseded placed-texture eviction active (LARP_TEXTURE_SUPERSEDED=0 disables)"
+            );
+        }
+        on
+    })
+}
+
+const SUPERSEDED_IDLE_GONE_MS: u64 = 2_000;
+const SUPERSEDED_BACK_MS: u64 = 10_000;
+
+static SUPERSEDED_DUE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// `[marked, evicted, evicted_bytes, recreated_within_10s, recreated_total]`.
+static PLACED_SUPERSEDED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Whether two placed texture descriptions have a different shape (width, height,
+/// or depth/array layers). Same-shape entries at one address are format/mip views
+/// of the same texture and must not supersede each other.
+fn other_shape(a: &[u32; 14], b: &[u32; 14]) -> bool {
+    (a[4], a[5], a[6], a[7] & 0xFFFF) != (b[4], b[5], b[6], b[7] & 0xFFFF)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SupersededLook {
+    Now,
+    Later,
+    Out,
+}
+
+fn superseded_look(
+    superseded: bool,
+    used: u64,
+    fills_ok: bool,
+    host_wrote: bool,
+    has_casts: bool,
+    idle: bool,
+) -> SupersededLook {
+    if !superseded || used == 0 || !fills_ok || host_wrote || has_casts {
+        SupersededLook::Out
+    } else if idle {
+        SupersededLook::Now
+    } else {
+        SupersededLook::Later
+    }
+}
+
+fn supersede_at(
+    map: &std::collections::BTreeMap<(u64, [u32; 14]), usize>,
+    address: u64,
+    desc: &[u32; 14],
+    current: usize,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let marked: Vec<usize> = map
+        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .filter(|&((_, k), &r)| r != current && other_shape(k, desc))
+        .map(|(_, &r)| r)
+        .filter(|&r| {
+            let res = resource(r as This);
+            fills(&res.desc)
+                && res.host.casts.is_empty()
+                && !res.host.host_written.load(Relaxed)
+                && !res.host.superseded.swap(true, Relaxed)
+        })
+        .collect();
+    if !marked.is_empty() {
+        PLACED_SUPERSEDED[0].fetch_add(marked.len() as u64, Relaxed);
+        SUPERSEDED_DUE.lock().unwrap_or_else(|e| e.into_inner()).extend(marked);
+    }
+}
+
+/// Retires idle host copies of placed textures superseded at their address,
+/// always routing evicted `HostTexture` objects through Larp's fence-deferred
+/// reaper (`crate::host::retire_release`) so in-flight submissions and view
+/// mirrors can never see a dangling `ID3D12Resource`.
+pub(crate) fn let_go_superseded() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !superseded_on() {
+        return;
+    }
+    let due = {
+        let mut q = SUPERSEDED_DUE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *q)
+    };
+    let now = crate::host::now_ms();
+    let mut later = Vec::new();
+    for r_ptr in due {
+        let res = resource(r_ptr as This);
+        let used = res.host.used_ms.load(Relaxed);
+        let look = superseded_look(
+            res.host.superseded.load(Relaxed),
+            used,
+            fills(&res.desc),
+            res.host.host_written.load(Relaxed),
+            !res.host.casts.is_empty(),
+            now.saturating_sub(used) >= SUPERSEDED_IDLE_GONE_MS,
+        );
+        match look {
+            SupersededLook::Out => continue,
+            SupersededLook::Later => {
+                later.push(r_ptr);
+                continue;
+            }
+            SupersededLook::Now => {}
+        }
+        let retired = {
+            let mut made = res.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let can_evict = matches!(
+                made.as_ref(),
+                Some((h, None)) if std::sync::Arc::strong_count(h) == 1
+            );
+            if can_evict {
+                made.take().map(|(h, _)| h)
+            } else {
+                if made.is_some() {
+                    later.push(r_ptr);
+                }
+                None
+            }
+        };
+        if let Some(h) = retired {
+            let bytes = h.bytes;
+            res.host.evicted_at_ms.store(now.max(1), Relaxed);
+            PLACED_SUPERSEDED[1].fetch_add(1, Relaxed);
+            PLACED_SUPERSEDED[2].fetch_add(bytes, Relaxed);
+            crate::host::retire_release(bytes as usize, h);
+        }
+    }
+    if !later.is_empty() {
+        SUPERSEDED_DUE.lock().unwrap_or_else(|e| e.into_inner()).extend(later);
+    }
+    static LAST_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let evicted = PLACED_SUPERSEDED[1].load(Relaxed);
+    if evicted > 0 {
+        let last = LAST_LOG.load(Relaxed);
+        if now >= last + 5_000
+            && LAST_LOG.compare_exchange(last, now, Relaxed, Relaxed).is_ok()
+        {
+            tracing::info!(
+                marked = PLACED_SUPERSEDED[0].load(Relaxed),
+                evicted,
+                evicted_mb = PLACED_SUPERSEDED[2].load(Relaxed) >> 20,
+                recreated_10s = PLACED_SUPERSEDED[3].load(Relaxed),
+                recreated = PLACED_SUPERSEDED[4].load(Relaxed),
+                "placed textures superseded at their address (LARP_TEXTURE_SUPERSEDED)"
+            );
+        }
+    }
 }
 
 pub(crate) extern "system" fn create_placed(
@@ -4346,5 +4563,34 @@ mod resource_desc1_tests {
             );
             assert!(placed_out.is_null());
         }
+    }
+
+    #[test]
+    fn superseded_policy_respects_auto_4gb_and_overrides() {
+        assert!(superseded_for(None, true));
+        assert!(!superseded_for(None, false));
+        assert!(!superseded_for(Some("0"), true));
+        assert!(!superseded_for(Some("off"), true));
+        assert!(superseded_for(Some("1"), false));
+    }
+
+    #[test]
+    fn superseded_look_protects_format_castable_and_host_written_textures() {
+        let mut a = [0u32; 14];
+        a[4] = 512;
+        a[6] = 512;
+        a[7] = 1;
+        let mut same_shape_other_fmt = a;
+        same_shape_other_fmt[8] = 67;
+        assert!(!other_shape(&a, &same_shape_other_fmt));
+        let mut diff_shape = a;
+        diff_shape[4] = 1024;
+        assert!(other_shape(&a, &diff_shape));
+
+        assert_eq!(superseded_look(true, 100, true, false, false, true), SupersededLook::Now);
+        assert_eq!(superseded_look(true, 100, true, false, false, false), SupersededLook::Later);
+        assert_eq!(superseded_look(true, 100, true, false, true, true), SupersededLook::Out);
+        assert_eq!(superseded_look(true, 100, true, true, false, true), SupersededLook::Out);
+        assert_eq!(superseded_look(true, 100, false, false, false, true), SupersededLook::Out);
     }
 }

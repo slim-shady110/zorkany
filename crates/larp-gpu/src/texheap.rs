@@ -61,9 +61,33 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
-pub(crate) const BLOCK: u64 = 64 << 20;
+/// Default placed-texture heap block size on >= 8 GB GPUs.
+const DEFAULT_BLOCK_MB: u64 = 64;
+/// Default placed-texture heap block size on <= 4 GB GPUs (`LARP_AUTO_4GB`).
+const SMALL_4GB_BLOCK_MB: u64 = 16;
+
+fn parse_block_bytes(value: Option<&str>, auto_4gb: bool) -> u64 {
+    let mb = value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|mb| mb.clamp(8, 64))
+        .unwrap_or(if auto_4gb { SMALL_4GB_BLOCK_MB } else { DEFAULT_BLOCK_MB });
+    mb << 20
+}
+
+/// The size of a heap of the pools' (`LARP_TEXHEAP_BLOCK_MB`, 8..=64 MiB;
+/// auto 16 MiB under `LARP_AUTO_4GB`, 64 MiB otherwise). Single textures larger
+/// than this fall back cleanly to a dedicated committed allocation in `shim.cpp`.
+pub(crate) fn block_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        parse_block_bytes(
+            std::env::var("LARP_TEXHEAP_BLOCK_MB").ok().as_deref(),
+            crate::host::auto_4gb(),
+        )
+    })
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -85,7 +109,8 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    let block = block_bytes();
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -93,8 +118,8 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                 Ok(allocator) => {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                         layer's pools (LARP_TEXHEAP_BLOCK_MB), a heap made while the card's budget allows",
+                        block_bytes() >> 20
                     );
                     Some(allocator)
                 }
@@ -120,7 +145,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(block_bytes());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -188,4 +213,18 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_block_bytes;
+
+    #[test]
+    fn adaptive_block_size_defaults_16mb_on_4gb_and_clamps_overrides() {
+        assert_eq!(parse_block_bytes(None, true), 16 << 20);
+        assert_eq!(parse_block_bytes(None, false), 64 << 20);
+        assert_eq!(parse_block_bytes(Some("32"), true), 32 << 20);
+        assert_eq!(parse_block_bytes(Some("4"), true), 8 << 20);
+        assert_eq!(parse_block_bytes(Some("128"), false), 64 << 20);
+    }
 }

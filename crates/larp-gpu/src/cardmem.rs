@@ -125,7 +125,8 @@ impl Figures {
     /// textures of the next frames take with no heap made. A sixteenth of
     /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        let least = if crate::host::auto_4gb() { RESERVE_LEAST_4GB } else { RESERVE_LEAST };
+        (self.budget / 16).clamp(least, RESERVE_MOST)
     }
 }
 
@@ -133,6 +134,7 @@ impl Figures {
 const MARGIN_LEAST: u64 = 256 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
+const RESERVE_LEAST_4GB: u64 = 128 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
 
 /// How long figures are held when no frame begins (a load).
@@ -333,7 +335,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block_bytes()),
             mb(all.saturating_sub(pooled))
         )
     });

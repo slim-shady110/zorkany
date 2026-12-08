@@ -49,26 +49,65 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// A heap's size, and the largest buffer cut from one (larger ones are
-/// committed, as before).
-const HEAP: u64 = 128 << 20;
-const MOST: u64 = 32 << 20;
-
-/// The piece a buffer of `size` bytes takes (whole 64 KiB steps); `None`
-/// where it is larger than [`MOST`] (the caller commits it).
-fn piece_len(size: u64) -> Option<u64> {
-    let len = size.max(1).next_multiple_of(STEP);
-    (len <= MOST).then_some(len)
-}
+/// Default buffer pool heap size on >= 8 GB GPUs (128 MiB) and on <= 4 GB GPUs (32 MiB).
+const DEFAULT_HEAP_MB: u64 = 128;
+const SMALL_4GB_HEAP_MB: u64 = 32;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
+
+/// The piece a buffer of `size` bytes takes (whole 64 KiB steps); `None`
+/// where it is larger than [`most_bytes`] (the caller commits it).
+fn piece_len(size: u64) -> Option<u64> {
+    piece_len_up_to(size, most_bytes())
+}
+
+/// [`piece_len`] with the largest piece given (pure, for testing).
+fn piece_len_up_to(size: u64, most: u64) -> Option<u64> {
+    let len = size.max(1).next_multiple_of(STEP);
+    (len <= most).then_some(len)
+}
+
+fn parse_heap_bytes(value: Option<&str>, auto_4gb: bool) -> u64 {
+    let mb = value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|mb| mb.clamp(16, 128))
+        .unwrap_or(if auto_4gb { SMALL_4GB_HEAP_MB } else { DEFAULT_HEAP_MB });
+    mb << 20
+}
+
+/// Buffer pool heap block size (`LARP_BUFFER_HEAP_MB`, 16..=128 MiB;
+/// auto 32 MiB under `LARP_AUTO_4GB`, 128 MiB otherwise).
+fn heap_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let bytes = parse_heap_bytes(
+            std::env::var("LARP_BUFFER_HEAP_MB").ok().as_deref(),
+            crate::host::auto_4gb(),
+        );
+        if bytes != (DEFAULT_HEAP_MB << 20) {
+            tracing::info!(
+                heap_mb = bytes >> 20,
+                "placed buffer heaps: using {} MB blocks (LARP_BUFFER_HEAP_MB)",
+                bytes >> 20
+            );
+        }
+        bytes
+    })
+}
+
+/// Largest buffer cut from a pool heap (at most `heap_bytes() / 4`, clamped to 8..=32 MiB).
+fn most_bytes() -> u64 {
+    (heap_bytes() / 4).clamp(8 << 20, 32 << 20)
+}
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,7 +138,7 @@ struct Heap {
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free.empty(HEAP)
+        self.free.empty(heap_bytes())
     }
 }
 
@@ -228,7 +267,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
     }
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_bytes(),
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -255,8 +294,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    let heap_size = heap_bytes();
+    crate::made::at("heap of placed buffers", heap_size);
+    crate::hostmem::heap_of_pieces(kind.place(), heap_size);
     crate::residency::set_heap(
         device,
         &heap,
@@ -265,7 +305,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let made = Heap {
         heap: heap.clone(),
-        free: Free::first_taken(HEAP, len),
+        free: Free::first_taken(heap_size, len),
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
@@ -307,7 +347,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, heap_bytes());
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -489,7 +529,7 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+    if len == 0 || !len.is_multiple_of(STEP) || len > most_bytes() {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -514,14 +554,22 @@ pub(crate) fn counts() -> [u64; 5] {
 mod tests {
     use super::*;
 
+    /// The default heap (more than 4 GB of VRAM) and its largest piece.
+    const HEAP: u64 = DEFAULT_HEAP_MB << 20;
+    const MOST: u64 = 32 << 20;
+
     #[test]
     fn a_piece_is_whole_steps_up_to_the_largest() {
-        assert_eq!(piece_len(0), Some(STEP));
-        assert_eq!(piece_len(STEP + 1), Some(2 * STEP));
-        assert_eq!(piece_len(MOST - 1), Some(MOST));
-        assert_eq!(piece_len(MOST), Some(MOST));
+        assert_eq!(piece_len_up_to(0, MOST), Some(STEP));
+        assert_eq!(piece_len_up_to(STEP + 1, MOST), Some(2 * STEP));
+        assert_eq!(piece_len_up_to(MOST - 1, MOST), Some(MOST));
+        assert_eq!(piece_len_up_to(MOST, MOST), Some(MOST));
         // Larger buffers are committed, not placed.
-        assert_eq!(piece_len(MOST + 1), None);
+        assert_eq!(piece_len_up_to(MOST + 1, MOST), None);
+        // A 32 MiB heap on a 4 GB card cuts pieces of at most 8 MiB.
+        let small_most = 8 << 20;
+        assert_eq!(piece_len_up_to(small_most, small_most), Some(small_most));
+        assert_eq!(piece_len_up_to(small_most + 1, small_most), None);
     }
 
     /// A heap as large as its largest piece: that piece fills it and
@@ -561,5 +609,14 @@ mod tests {
         free.give_back(at, len);
         assert!(free.empty(HEAP));
         assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &HEAP)]);
+    }
+
+    #[test]
+    fn adaptive_buffer_heap_defaults_32mb_on_4gb_and_clamps_overrides() {
+        assert_eq!(parse_heap_bytes(None, true), 32 << 20);
+        assert_eq!(parse_heap_bytes(None, false), 128 << 20);
+        assert_eq!(parse_heap_bytes(Some("64"), true), 64 << 20);
+        assert_eq!(parse_heap_bytes(Some("8"), true), 16 << 20);
+        assert_eq!(parse_heap_bytes(Some("256"), false), 128 << 20);
     }
 }

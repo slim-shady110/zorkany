@@ -2740,12 +2740,91 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
+/// BVH-only compute shader classes that produce unused work when host ray
+/// tracing is unavailable (`!crate::rt::is_available()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeadRtKind {
+    Skin,
+    Hair,
+    ProbeTraceBvh,
+    RaytraceVBuffer,
+}
+
+fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
+    let has = |needle: &[u8]| container.windows(needle.len()).any(|w| w == needle);
+    if has(b"CSComputeSkinning") {
+        Some(DeadRtKind::Skin)
+    } else if has(b"CSGenerateHairVB") {
+        Some(DeadRtKind::Hair)
+    } else if has(b"CS_ScreenProbes_TraceRays")
+        && has(b"_BVH")
+        && !has(b"Voxels")
+        && !has(b"Fallback")
+    {
+        Some(DeadRtKind::ProbeTraceBvh)
+    } else if has(b"CS_RaytraceVBuffer") && !has(b"Voxels") && !has(b"Fallback") {
+        Some(DeadRtKind::RaytraceVBuffer)
+    } else {
+        None
+    }
+}
+
+/// Parses opt-in `LARP_RT_SKIP_DEAD` (default OFF, and strictly forced OFF
+/// whenever host DXR 1.1 ray tracing is active so hardware RT is never broken).
+fn parse_rt_skip_dead(rt_available: bool, value: Option<&str>) -> bool {
+    if rt_available {
+        return false;
+    }
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn rt_skip_dead_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let rt_available = crate::rt::is_available();
+        let raw = std::env::var("LARP_RT_SKIP_DEAD").ok();
+        let on = parse_rt_skip_dead(rt_available, raw.as_deref());
+        if on {
+            tracing::info!(
+                "pipelines: LARP_RT_SKIP_DEAD=1 skipping dead BVH-only compute passes (host RT is off)"
+            );
+        } else if rt_available && parse_rt_skip_dead(false, raw.as_deref()) {
+            tracing::info!(
+                "pipelines: LARP_RT_SKIP_DEAD ignored because host DXR 1.1 ray tracing is active"
+            );
+        }
+        on
+    })
+}
+
+fn dead_rt_left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    if !rt_skip_dead_on() {
+        return None;
+    }
+    for shader in shaders {
+        if shader.stage != "compute" {
+            continue;
+        }
+        match dead_rt_kind(&shader.container) {
+            Some(DeadRtKind::Skin) => return Some("LARP_RT_SKIP_DEAD: BVH skinning compute pass without host RT"),
+            Some(DeadRtKind::Hair) => return Some("LARP_RT_SKIP_DEAD: BVH hair compute pass without host RT"),
+            Some(DeadRtKind::ProbeTraceBvh) => return Some("LARP_RT_SKIP_DEAD: BVH screen-probe trace without host RT"),
+            Some(DeadRtKind::RaytraceVBuffer) => return Some("LARP_RT_SKIP_DEAD: BVH vbuffer trace without host RT"),
+            None => {}
+        }
+    }
+    None
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in LARP_LEAVE_OUT");
     }
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
+    }
+    if let Some(why) = dead_rt_left_out(shaders) {
+        return Some(why);
     }
     None
 }
@@ -3716,5 +3795,35 @@ mod max_resident_pipelines_tests {
         assert_eq!(parse_max_resident_pipelines(Some("unlimited"), true), None);
         assert_eq!(parse_max_resident_pipelines(Some("250"), false), Some(250));
         assert_eq!(parse_max_resident_pipelines(Some(" 600 "), true), Some(600));
+    }
+}
+
+#[cfg(test)]
+mod rt_skip_dead_tests {
+    use super::{DeadRtKind, dead_rt_kind, parse_rt_skip_dead};
+
+    #[test]
+    fn strictly_disabled_when_host_rt_is_active_and_opt_in_otherwise() {
+        assert!(!parse_rt_skip_dead(true, Some("1")));
+        assert!(!parse_rt_skip_dead(true, Some("on")));
+        assert!(!parse_rt_skip_dead(false, None));
+        assert!(!parse_rt_skip_dead(false, Some("0")));
+        assert!(parse_rt_skip_dead(false, Some("1")));
+        assert!(parse_rt_skip_dead(false, Some("true")));
+    }
+
+    #[test]
+    fn matches_only_bvh_compute_classes_and_excludes_voxels_or_standard_skinning() {
+        assert_eq!(dead_rt_kind(b"x/CSComputeSkinning_16"), Some(DeadRtKind::Skin));
+        assert_eq!(dead_rt_kind(b"x/CSGenerateHairVB"), Some(DeadRtKind::Hair));
+        assert_eq!(
+            dead_rt_kind(b"CS_ScreenProbes_TraceRays_BVH"),
+            Some(DeadRtKind::ProbeTraceBvh)
+        );
+        assert_eq!(dead_rt_kind(b"CS_ScreenProbes_TraceRays_BVH_Voxels"), None);
+        assert_eq!(dead_rt_kind(b"CS_ScreenProbes_TraceRays_BVH_Fallback"), None);
+        assert_eq!(dead_rt_kind(b"CS_RaytraceVBuffer_Main"), Some(DeadRtKind::RaytraceVBuffer));
+        assert_eq!(dead_rt_kind(b"CS_RaytraceVBuffer_Voxels"), None);
+        assert_eq!(dead_rt_kind(b"CS_PedStandardSkinning"), None);
     }
 }

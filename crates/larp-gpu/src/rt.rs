@@ -220,6 +220,18 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// Whether host DXR 1.1 ray tracing is active or available on this run,
+/// without triggering lazy GPU command-list setup.
+pub(crate) fn is_available() -> bool {
+    if let Some(ready) = READY.get() {
+        return ready.is_some();
+    }
+    if !crate::bvh::hooked() {
+        return false;
+    }
+    host().is_some_and(|h| crate::host::raytracing_tier(&h.device).unwrap_or(0) >= D3D12_RAYTRACING_TIER_1_1.0)
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;

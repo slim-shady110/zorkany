@@ -25,6 +25,8 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
+use std::sync::OnceLock;
+
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
@@ -34,6 +36,38 @@ const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
+
+/// Parses `LARP_SEND_MOST_MB` (opt-in soft budget for retained upload arenas;
+/// default `0` = stock 5 s idle trim only).
+///
+/// Unlike Darner's monolithic `send.rs` staging buffer, LarpCity's `Staging`
+/// already bounds upload bursts into 16 MiB arenas (`ARENA_PIECE_MOST = 4 MiB`)
+/// with 5 s idle trimming and has no safe mid-submission split point without
+/// dropping frame uploads. When `LARP_SEND_MOST_MB` is set to a positive MiB
+/// value, `Staging::trim` immediately reclaims any completed spare arenas
+/// (`waiting == 0 && sent_in <= finished`) whenever live arena bytes exceed
+/// this soft budget, without ever dropping or refusing required uploads.
+fn parse_send_most_bytes(value: Option<&str>) -> u64 {
+    match value.map(str::trim).and_then(|v| v.parse::<u64>().ok()) {
+        Some(0) | None => 0,
+        Some(mb) => mb.clamp(16, 4096) << 20,
+    }
+}
+
+fn send_most_bytes() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let raw = std::env::var("LARP_SEND_MOST_MB").ok();
+        let bytes = parse_send_most_bytes(raw.as_deref());
+        if bytes > 0 {
+            tracing::info!(
+                send_most_mb = bytes >> 20,
+                "staging: soft upload-arena retention cap enabled via LARP_SEND_MOST_MB"
+            );
+        }
+        bytes
+    })
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -200,14 +234,26 @@ impl Staging {
         }
     }
 
-    /// Takes spare arenas no upload has used for a while. Keep the current
-    /// arena ready for the next cut. The caller drops the returned buffers
-    /// outside its lock.
+    /// Takes spare arenas no upload has used for a while, or immediately when
+    /// live arena bytes exceed `LARP_SEND_MOST_MB` (if configured) and the
+    /// spare is reusable (`waiting == 0 && sent_in <= finished`). Keep the
+    /// current arena ready for the next cut. The caller drops the returned
+    /// buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        let cap = send_most_bytes();
+        let mut live_bytes = self.arenas.iter().filter(|s| s.is_some()).count() as u64 * ARENA;
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+            if Some(i) == self.current {
+                continue;
+            }
+            let Some(arena) = slot.as_mut() else {
+                continue;
+            };
+            let over_budget = cap > 0 && live_bytes > cap && arena.usage.reusable(finished);
+            if over_budget || arena.usage.expired(finished, now) {
                 released.push(slot.take().unwrap().buffer);
+                live_bytes = live_bytes.saturating_sub(ARENA);
             }
         }
         released
@@ -263,6 +309,16 @@ mod tests {
         assert!(!usage.expired(14, idle_since));
         assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
         assert!(usage.expired(14, idle_since + IDLE_MS));
+    }
+
+    #[test]
+    fn parse_send_most_bytes_defaults_to_opt_in_zero_and_clamps_positive_mb() {
+        assert_eq!(parse_send_most_bytes(None), 0);
+        assert_eq!(parse_send_most_bytes(Some("")), 0);
+        assert_eq!(parse_send_most_bytes(Some("0")), 0);
+        assert_eq!(parse_send_most_bytes(Some("8")), 16 << 20);
+        assert_eq!(parse_send_most_bytes(Some("64")), 64 << 20);
+        assert_eq!(parse_send_most_bytes(Some("99999")), 4096 << 20);
     }
 
     #[test]

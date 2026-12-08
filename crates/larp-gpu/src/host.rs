@@ -3361,6 +3361,42 @@ pub fn is_small_4gb_card() -> bool {
     probe_adapter_vram_mb().is_some_and(|mb| mb > 0 && mb <= 4096)
 }
 
+pub(crate) fn parse_auto_4gb(raw: Option<&str>, vram_mb: Option<u64>) -> bool {
+    let small = vram_mb.is_some_and(|mb| mb > 0 && mb <= 4096);
+    match raw.map(str::trim) {
+        Some(v) if !v.is_empty() => {
+            v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        }
+        _ => small,
+    }
+}
+
+/// Whether the automatic 4 GB VRAM hardware profile is active (`LARP_AUTO_4GB`,
+/// default ON when `vram_mb <= 4096`, OFF on larger cards; `LARP_AUTO_4GB=0`
+/// disables, `LARP_AUTO_4GB=1` forces on for testing).
+pub fn auto_4gb() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let vram = probe_adapter_vram_mb();
+        let on = parse_auto_4gb(std::env::var("LARP_AUTO_4GB").ok().as_deref(), vram);
+        if on {
+            tracing::info!(
+                vram_mb = vram.unwrap_or(0),
+                "4 GB hardware profile active (LARP_AUTO_4GB=0 disables): default card_budget=2250 MB, stream_budget=2000 MB, max_resident_pipelines=500, texheap_block_mb=16, buffer_heap_mb=32"
+            );
+        }
+        on
+    })
+}
+
+/// Default `--card-budget` (MiB) when `LARP_AUTO_4GB` is active and not explicitly set.
+pub const AUTO_4GB_CARD_BUDGET_MB: u64 = 2250;
+/// Default `--stream-budget` (MiB) when `LARP_AUTO_4GB` is active and not explicitly set.
+pub const AUTO_4GB_STREAM_BUDGET_MB: u64 = 2000;
+
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let mut last_err: Option<windows::core::Error> = None;
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
@@ -19682,6 +19718,17 @@ mod nvidia_driver_version_tests {
             Host::nvidia_driver_version_from_umd(0x0020_0000_0010_0680),
             61_664
         );
+    }
+
+    #[test]
+    fn auto_4gb_defaults_on_for_small_cards_and_respects_override() {
+        assert!(super::parse_auto_4gb(None, Some(3962)));
+        assert!(super::parse_auto_4gb(None, Some(4096)));
+        assert!(!super::parse_auto_4gb(None, Some(6144)));
+        assert!(!super::parse_auto_4gb(None, None));
+        assert!(!super::parse_auto_4gb(Some("0"), Some(3962)));
+        assert!(!super::parse_auto_4gb(Some("off"), Some(3962)));
+        assert!(super::parse_auto_4gb(Some("1"), Some(8192)));
     }
 }
 

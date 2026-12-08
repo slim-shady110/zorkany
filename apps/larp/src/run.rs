@@ -98,6 +98,9 @@ pub fn run(
         Console::SeriesS => larp_hle::console::Console::SeriesS,
     });
     println!("console        {}", larp_hle::console::current().name());
+    let auto_4gb = larp_gpu::auto_4gb();
+    let card_budget = card_budget.or_else(|| auto_4gb.then_some(larp_gpu::AUTO_4GB_CARD_BUDGET_MB));
+    let stream_budget = stream_budget.or_else(|| auto_4gb.then_some(larp_gpu::AUTO_4GB_STREAM_BUDGET_MB));
     larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {

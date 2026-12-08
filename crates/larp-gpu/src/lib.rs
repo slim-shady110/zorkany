@@ -88,6 +88,7 @@ pub mod hdr;
 pub mod hwinfo;
 pub(crate) mod hudless;
 mod host;
+pub use host::{is_small_4gb_card, probe_adapter_vram_mb};
 pub mod nvapi;
 mod indirect;
 pub mod list;

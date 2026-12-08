@@ -7,8 +7,19 @@
 //!
 //! Set `LARP_NO_ADVISOR=1` to silence.
 
+/// Recommended NVIDIA shader heap size in MiB for the given adapter VRAM.
+/// On `<= 4096 MiB` cards (e.g. RTX 3050 4 GB), 1024 MiB prevents `0x887A0005`
+/// Device Lost without over-committing VRAM/commit charge; larger cards use 2048 MiB.
+pub fn recommended_nv_heap_mb(vram_mb: Option<u64>) -> u32 {
+    if vram_mb.is_some_and(|mb| mb > 0 && mb <= 4096) {
+        1024
+    } else {
+        2048
+    }
+}
+
 #[cfg(windows)]
-pub fn check(heap: Option<Option<u32>>) {
+pub fn check(heap: Option<Option<u32>>, vram_mb: Option<u64>) {
     if std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
         return;
     }
@@ -16,8 +27,9 @@ pub fn check(heap: Option<Option<u32>>) {
     // 1. NVIDIA shader heap check
     if let Some(heap_mb) = heap {
         if heap_mb.is_none_or(|mb| mb < 1024) {
+            let rec = recommended_nv_heap_mb(vram_mb);
             eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
-            eprintln!("{}", nv_heap_fix(std::env::current_exe().ok().as_deref()));
+            eprintln!("{}", nv_heap_fix(std::env::current_exe().ok().as_deref(), rec));
         }
     }
 
@@ -27,25 +39,26 @@ pub fn check(heap: Option<Option<u32>>) {
     }
 }
 
-/// The shader heap fix with this `larp.exe` named in full. An administrator
-/// PowerShell starts in `System32`, where a bare `larp.exe` is not found.
+/// The shader heap fix with this `larp.exe` named in full, asking for `mb`
+/// ([`recommended_nv_heap_mb`]). An administrator PowerShell starts in
+/// `System32`, where a bare `larp.exe` is not found.
 #[cfg(any(windows, test))]
-fn nv_heap_fix(exe: Option<&std::path::Path>) -> String {
+fn nv_heap_fix(exe: Option<&std::path::Path>, mb: u32) -> String {
     let exe = exe.map_or_else(|| "larp.exe".to_owned(), |path| path.display().to_string());
-    larp_core::i18n::format("advisor.nv_heap_fix", &[&nv_heap_command(&exe)])
+    larp_core::i18n::format("advisor.nv_heap_fix", &[&nv_heap_command(&exe, mb)])
 }
 
-/// `nv-profile --mb 2048` for `exe`: the bare path when it needs no quoting,
+/// `nv-profile --mb <mb>` for `exe`: the bare path when it needs no quoting,
 /// which runs in cmd.exe and PowerShell alike; otherwise a PowerShell call
 /// with the path as a literal single-quoted string (quotes doubled), so `$`
 /// and backticks in a folder name are not expanded.
 #[cfg(any(windows, test))]
-fn nv_heap_command(exe: &str) -> String {
+fn nv_heap_command(exe: &str, mb: u32) -> String {
     let bare = exe
         .chars()
         .all(|c| c.is_alphanumeric() || matches!(c, '\\' | ':' | '.' | '_' | '-'));
     if bare {
-        return format!("{exe} nv-profile --mb 2048");
+        return format!("{exe} nv-profile --mb {mb}");
     }
     let mut quoted = String::with_capacity(exe.len() + 2);
     for c in exe.chars() {
@@ -55,11 +68,11 @@ fn nv_heap_command(exe: &str) -> String {
         }
         quoted.push(c);
     }
-    format!("& '{quoted}' nv-profile --mb 2048")
+    format!("& '{quoted}' nv-profile --mb {mb}")
 }
 
 #[cfg(not(windows))]
-pub fn check(_heap: Option<Option<u32>>) {}
+pub fn check(_heap: Option<Option<u32>>, _vram_mb: Option<u64>) {}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
@@ -141,14 +154,23 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_smbios_ram_below_rated;
+    use super::{parse_smbios_ram_below_rated, recommended_nv_heap_mb};
+
+    #[test]
+    fn recommends_1024_mb_nv_heap_on_4gb_cards_and_2048_otherwise() {
+        assert_eq!(recommended_nv_heap_mb(Some(3962)), 1024);
+        assert_eq!(recommended_nv_heap_mb(Some(4096)), 1024);
+        assert_eq!(recommended_nv_heap_mb(Some(6144)), 2048);
+        assert_eq!(recommended_nv_heap_mb(Some(8192)), 2048);
+        assert_eq!(recommended_nv_heap_mb(None), 2048);
+    }
 
     use super::nv_heap_command;
 
     #[test]
     fn heap_command_is_the_bare_path_when_no_quoting_is_needed() {
         assert_eq!(
-            nv_heap_command(r"D:\Games\Larp\bin\larp.exe"),
+            nv_heap_command(r"D:\Games\Larp\bin\larp.exe", 2048),
             r"D:\Games\Larp\bin\larp.exe nv-profile --mb 2048"
         );
     }
@@ -156,7 +178,7 @@ mod tests {
     #[test]
     fn heap_command_single_quotes_a_path_with_a_space() {
         assert_eq!(
-            nv_heap_command(r"C:\Games\My Larp\Larp\bin\larp.exe"),
+            nv_heap_command(r"C:\Games\My Larp\Larp\bin\larp.exe", 2048),
             r"& 'C:\Games\My Larp\Larp\bin\larp.exe' nv-profile --mb 2048"
         );
     }
@@ -164,18 +186,31 @@ mod tests {
     #[test]
     fn heap_command_keeps_dollar_literal_and_doubles_single_quotes() {
         assert_eq!(
-            nv_heap_command(r"D:\$old\O'Neil\larp.exe"),
+            nv_heap_command(r"D:\$old\O'Neil\larp.exe", 2048),
             r"& 'D:\$old\O''Neil\larp.exe' nv-profile --mb 2048"
         );
         assert_eq!(
-            nv_heap_command("D:\\a`b\\O\u{2019}s\\larp.exe"),
+            nv_heap_command("D:\\a`b\\O\u{2019}s\\larp.exe", 2048),
             "& 'D:\\a`b\\O\u{2019}\u{2019}s\\larp.exe' nv-profile --mb 2048"
         );
     }
 
     #[test]
+    fn heap_command_names_the_recommended_size() {
+        assert_eq!(
+            nv_heap_command(r"D:\Games\Larp\bin\larp.exe", recommended_nv_heap_mb(Some(3962))),
+            r"D:\Games\Larp\bin\larp.exe nv-profile --mb 1024"
+        );
+        assert_eq!(
+            nv_heap_command(r"C:\My Larp\larp.exe", 1024),
+            r"& 'C:\My Larp\larp.exe' nv-profile --mb 1024"
+        );
+    }
+
+    #[test]
     fn heap_fix_without_a_path_still_gives_a_command() {
-        assert!(super::nv_heap_fix(None).ends_with("larp.exe nv-profile --mb 2048"));
+        assert!(super::nv_heap_fix(None, 2048).ends_with("larp.exe nv-profile --mb 2048"));
+        assert!(super::nv_heap_fix(None, 1024).ends_with("larp.exe nv-profile --mb 1024"));
     }
 
     fn type17(mem_size: u16, rated: u16, configured: u16, strings: &[u8]) -> Vec<u8> {

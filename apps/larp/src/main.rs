@@ -292,7 +292,11 @@ fn main() -> Result<()> {
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check(read.and_then(|(mb, same_profile)| same_profile.then_some(mb)));
+                #[cfg(windows)]
+                let vram_mb = larp_gpu::probe_adapter_vram_mb();
+                #[cfg(not(windows))]
+                let vram_mb = None;
+                advisor::check(read.and_then(|(mb, same_profile)| same_profile.then_some(mb)), vram_mb);
                 mods::load_all(host);
             }
             run::run(

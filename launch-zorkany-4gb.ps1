@@ -1,0 +1,105 @@
+# Zorkany-Larp 4 GB VRAM Launcher (RTX 3050 Laptop GPU target)
+# Runs E:\Zorkany-Larp\target\release\larp.exe using the existing Larp runtime
+# assets (cache\, data\, bin\dlss, bin\fsr, bin\shader-replace, bin\D3D12)
+# without touching saves in data\7952987A or modifying the game directory.
+param(
+    [switch]$Intro,
+    [switch]$SeriesX,
+    [int]$StreamBudget = 2000,
+    [int]$CardBudget = 2050,
+    [int]$FrameRate = 30
+)
+$ErrorActionPreference = 'Stop'
+
+$repoRoot   = $PSScriptRoot
+$larpExe    = Join-Path $repoRoot 'target\release\larp.exe'
+$runtimeDir = Join-Path $env:LOCALAPPDATA 'CNF-Larp-Community'
+$runtimeBin = Join-Path $runtimeDir 'bin'
+$gameDir    = 'E:\GTA VI\GTA6.Xbox.v1.0.2.1-CYBERLEEK'
+$title      = Join-Path $gameDir 'game_scarlett_master.exe'
+
+if (-not (Test-Path -LiteralPath $larpExe)) {
+    throw "Release binary not found at $larpExe. Build with: cargo build --release --locked -p larp"
+}
+if (-not (Test-Path -LiteralPath $title)) {
+    throw "Game executable not found at $title"
+}
+
+# Ensure Agility SDK (D3D12\) sits beside target\release\larp.exe (D3D12SDKPath = .\D3D12\)
+$srcD3D12 = Join-Path $runtimeBin 'D3D12'
+$dstD3D12 = Join-Path (Split-Path -Parent $larpExe) 'D3D12'
+if ((Test-Path -LiteralPath $srcD3D12) -and -not (Test-Path -LiteralPath $dstD3D12)) {
+    Copy-Item -LiteralPath $srcD3D12 -Destination $dstD3D12 -Recurse -Force
+}
+
+# Clean inherited LARP_* variables, then apply the Zorkany-Larp 4 GB profile cleanly
+Get-ChildItem env:LARP_* -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item "env:$($_.Name)" }
+
+$env:LARP_CACHE_DIR = Join-Path $runtimeDir 'cache'
+$env:LARP_DATA_DIR  = Join-Path $runtimeDir 'data'
+$env:LARP_DLSS_PATH = Join-Path $runtimeBin 'dlss'
+$env:LARP_FSR_PATH  = Join-Path $runtimeBin 'fsr'
+# Run 20 isolated RTX 3050 tuned shader profile (Rank 1 + Rank 2 only; stock bin\shader-replace untouched):
+$env:LARP_SHADER_REPLACE = Join-Path $repoRoot 'target\shader-replace-3050'
+$env:LARP_FRAME_RATE = "$FrameRate"
+$env:LARP_DS_TRIGGERS = '1'
+$env:LARP_PROMPTS = 'auto'
+$env:LARP_TRAINER = '1'
+
+# --- Zorkany-Larp Run 20 Profile (Commit 4 allocators + Zero-Stall Async Pipelines + AVX2 BCPack + Rank 1/2 Shaders) ---
+$env:LARP_AUTO_4GB               = '1'    # 16 MiB texheap / 32 MiB buffer-heap + 128 MiB 4 GB reserve
+$env:LARP_TEXHEAP_BLOCK_MB       = '16'   # 16 MiB D3D12MA placed-texture blocks (down from 64 MiB)
+$env:LARP_BUFFER_HEAP_MB         = '32'   # 32 MiB buffer pool heaps (down from 64 MiB)
+$env:LARP_CARD_COPIES_MB         = '512'  # Shaves ~135 MB off title memory copies to stay < 4.1 GB VRAM
+
+# Zero-stall async pipeline compilation + worker mesh pre-warming (keeps ~150 MB VRAM free, zero LRU thrash):
+$env:LARP_KEEP_DRAWN_PIPELINES   = '0'
+$env:LARP_MAX_RESIDENT_PIPELINES = '0'
+$env:LARP_COMPILE_ASYNC          = '1'
+$env:LARP_PIPE_SKIP              = 'wide'
+$env:LARP_MESH_WARM              = '1'
+
+# Faster DirectStorage BCPack texture decompression (AVX2, zero VRAM cost):
+$env:LARP_BCPACK_AVX2            = '1'
+
+# Flicker/eviction toggles kept OFF for Run 20:
+$env:LARP_TEXTURE_SUPERSEDED     = '0'
+$env:LARP_TEXTURE_AT_CACHE       = '0'
+$env:LARP_FAST_GUARD             = '0'
+$env:LARP_TAKE_BLOCKS            = '0'
+$env:LARP_PACK_SMALL             = '0'
+$env:LARP_SEND_MOST_MB           = '0'
+
+# --- Opt-in flags (unset for Run 20) ---
+# $env:LARP_WINDOWS_MAPPED_MB    = '1024'
+# $env:LARP_RT_SKIP_DEAD         = '1'
+
+$logs = Join-Path $runtimeDir 'logs'
+New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
+$log = Join-Path $logs 'play-zorkany.log'
+
+$console = if ($SeriesX) { 'series-x' } else { 'series-s' }
+$args_ = @(
+    'run', "`"$title`"", '--execute',
+    '--console', $console,
+    '--stream-budget', "$StreamBudget",
+    '--card-budget', "$CardBudget",
+    '--'
+)
+if (-not $Intro) { $args_ += '-skipToIIS' }
+
+Write-Host "Zorkany-Larp (zorkany-4gb) -> $console | frame_rate=$FrameRate | stream_budget=$StreamBudget | card_budget=$CardBudget"
+Write-Host "binary: $larpExe"
+Write-Host "log:    $log"
+
+Set-Location $runtimeDir
+$p = Start-Process -FilePath $larpExe -ArgumentList $args_ -NoNewWindow -PassThru `
+    -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+$null = $p.Handle
+$p.WaitForExit()
+if (Test-Path -LiteralPath "$log.err") {
+    Get-Content -LiteralPath "$log.err" | Add-Content -LiteralPath $log
+    Remove-Item -LiteralPath "$log.err"
+}
+Write-Host "exit $($p.ExitCode)"
+exit $p.ExitCode

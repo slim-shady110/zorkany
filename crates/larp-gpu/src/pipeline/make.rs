@@ -331,6 +331,18 @@ impl Pending {
             done.notify_all();
             return;
         };
+        // `LARP_MESH_WARM=1` (from dsvk/bandaid): warm newly built mesh
+        // pipelines on the background worker thread via a private closed
+        // command list so NVIDIA's lazy mesh-shader compile happens off the
+        // title thread.
+        if let Some(p) = made.as_ref()
+            && mesh_warm()
+            && WORKER_THREAD.get()
+            && !holding_input()
+            && self.shaders.iter().any(|s| s.stage == "mesh")
+        {
+            warm_mesh(p);
+        }
         if made.is_none() || !self.release_if_unasked(keep_resident) {
             if world && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
@@ -853,6 +865,32 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
     }
     if !p.is_made() {
         start(p, REQUESTED);
+        // Zero-stall async pipeline compilation (`LARP_COMPILE_ASYNC=1` /
+        // `LARP_PIPE_SKIP=colour|wide`, ported from dsvk/bandaid): skip
+        // non-cull, non-lasting, non-screen-pass graphics draws while
+        // background workers build the pipeline at the front of the queue.
+        let cull = in_cull_chain(&p.shaders);
+        let graphics = p.graphics.as_deref().or_else(|| p.base.as_ref().and_then(|b| b.graphics.as_deref()));
+        if compile_async() && !cull && !p.lasting() && graphics.is_some_and(|g| !g.screen_pass()) {
+            note_async_skip(p, frame);
+            bump_requested(p);
+            return None;
+        }
+        let skip_mode = pipe_skip_mode();
+        if skip_mode != 0 && !cull && !p.lasting() && p.stores_known_none() {
+            if let Some(g) = graphics {
+                let can_skip = if !g.writes_depth_or_stencil() {
+                    true
+                } else {
+                    skip_mode == 2 && !g.screen_pass()
+                };
+                if can_skip {
+                    note_async_skip(p, frame);
+                    bump_requested(p);
+                    return None;
+                }
+            }
+        }
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
@@ -2320,6 +2358,7 @@ fn workers() -> bool {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(move || {
+                    WORKER_THREAD.set(true);
                     register_worker(i);
                     // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
                     // worker past them has its own, which no waiter raises by.
@@ -3826,5 +3865,218 @@ mod rt_skip_dead_tests {
         assert_eq!(dead_rt_kind(b"CS_RaytraceVBuffer_Main"), Some(DeadRtKind::RaytraceVBuffer));
         assert_eq!(dead_rt_kind(b"CS_RaytraceVBuffer_Voxels"), None);
         assert_eq!(dead_rt_kind(b"CS_PedStandardSkinning"), None);
+    }
+}
+
+/// Program name embedded before `_Wrapped` in a console shader container,
+/// used to keep the title's culling chain synchronous under `LARP_COMPILE_ASYNC`.
+fn cull_program_name(container: &[u8]) -> Option<&str> {
+    const END: &[u8] = b"_Wrapped";
+    let at = container.windows(END.len()).position(|w| w == END)?;
+    let start = container[..at]
+        .iter()
+        .rposition(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b':'))
+        .map_or(0, |i| i + 1);
+    (at - start >= 4).then(|| std::str::from_utf8(&container[start..at]).ok()).flatten()
+}
+
+fn is_cull_chain_name(name: &str) -> bool {
+    let n = name.rsplit(':').next().unwrap_or(name);
+    let n = match n.rsplit_once('_') {
+        Some((head, tail)) if tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_hexdigit()) => head,
+        _ => n,
+    };
+    let has = |s: &str| n.contains(s);
+    has("DepthPyramid")
+        || has("DownsampleMinDepth")
+        || has("HiZ")
+        || has("Hiz")
+        || has("BatchCull")
+        || has("CullMeshlets")
+        || has("CulledMeshlet")
+        || has("BatchCSCull")
+        || has("BatchNoCull")
+        || has("CullMaskPass")
+        || n == "CS_Visibility"
+}
+
+fn in_cull_chain(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|s| {
+        matches!(s.stage, "compute" | "pixel")
+            && cull_program_name(&s.container).is_some_and(is_cull_chain_name)
+    })
+}
+
+impl Pending {
+    fn stores_known_none(&self) -> bool {
+        self.shaders
+            .iter()
+            .all(|s| matches!(s.translated.get(), Some(Some(t)) if !(t.stores || t.stores_by_address || t.stores_images)))
+    }
+}
+
+fn parse_compile_async(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn compile_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_compile_async(std::env::var("LARP_COMPILE_ASYNC").ok().as_deref());
+        if on {
+            tracing::info!(
+                "pipelines: async graphics pipeline compilation active (LARP_COMPILE_ASYNC=1; cull, compute, bakes, and screen passes still wait)"
+            );
+        }
+        on
+    })
+}
+
+fn parse_pipe_skip(value: Option<&str>) -> u8 {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("colour" | "color") => 1,
+        Some("wide") => 2,
+        _ => 0,
+    }
+}
+
+fn pipe_skip_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let m = parse_pipe_skip(std::env::var("LARP_PIPE_SKIP").ok().as_deref());
+        match m {
+            1 => tracing::info!("pipelines: colour-only draws skip while pipeline compiles (LARP_PIPE_SKIP=colour)"),
+            2 => tracing::info!("pipelines: non-screen-pass graphics draws skip while pipeline compiles (LARP_PIPE_SKIP=wide)"),
+            _ => {}
+        }
+        m
+    })
+}
+
+fn parse_mesh_warm(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn mesh_warm() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_mesh_warm(std::env::var("LARP_MESH_WARM").ok().as_deref());
+        if on {
+            tracing::info!(
+                "pipelines: mesh pipelines built in play are pre-warmed on their worker thread (LARP_MESH_WARM=1)"
+            );
+        }
+        on
+    })
+}
+
+fn bump_requested(p: &Arc<Pending>) {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
+        queue.requested.push_front(p.clone());
+    }
+}
+
+static ASYNC_SKIPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn note_async_skip(p: &Pending, frame: u64) {
+    let draws = ASYNC_SKIPS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if !p.dropped_once.swap(true, Ordering::Relaxed) {
+        let pipes = ASYNC_SKIPS[1].fetch_add(1, Ordering::Relaxed) + 1;
+        if pipes <= 16 || pipes.is_power_of_two() {
+            tracing::info!(
+                frame,
+                skipped_pipelines = pipes,
+                skipped_draws = draws,
+                shaders = ?p.shaders,
+                "pipelines: skipped draw while pipeline compiles asynchronously (LARP_COMPILE_ASYNC / LARP_PIPE_SKIP)"
+            );
+        }
+    }
+}
+
+thread_local! {
+    static WORKER_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WARM_LIST: std::cell::RefCell<
+        Option<(crate::allocators::Lease, windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+static MESH_WARMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Records a single dummy `DispatchMesh(1, 1, 1)` into a private closed command
+/// list (never submitted) on the pipeline worker thread so NVIDIA finishes lazy
+/// mesh-shader compilation off the title thread (`LARP_MESH_WARM=1`).
+fn warm_mesh(p: &HostPipeline) {
+    use windows::core::Interface;
+    let Some(host) = crate::host::host() else { return };
+    let began = Instant::now();
+    WARM_LIST.with_borrow_mut(|slot| {
+        let opened = match slot.take() {
+            Some((lease, list)) => {
+                drop(lease);
+                crate::allocators::open(crate::allocators::DIRECT, &list).map(|lease| (lease, list))
+            }
+            None => crate::allocators::create(crate::allocators::DIRECT, &host.device),
+        };
+        let Ok((lease, list)) = opened else { return };
+        // SAFETY: private open command list closed below and never executed;
+        // `p.root` and `p.pso` are live for the duration of this call.
+        unsafe {
+            list.SetGraphicsRootSignature(&p.root);
+            list.SetPipelineState(&p.pso);
+            if let Ok(l6) = list.cast::<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList6>() {
+                l6.DispatchMesh(1, 1, 1);
+            }
+            let _ = list.Close();
+        }
+        lease.closed();
+        *slot = Some((lease, list));
+    });
+    let n = MESH_WARMED[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let us = MESH_WARMED[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed)
+        + began.elapsed().as_micros() as u64;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(
+            warmed = n,
+            ms_so_far = us / 1000,
+            this_ms = began.elapsed().as_millis() as u64,
+            "pipelines: pre-warmed mesh pipeline on worker thread (LARP_MESH_WARM=1)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod async_compile_tests {
+    use super::{cull_program_name, is_cull_chain_name, parse_compile_async, parse_mesh_warm, parse_pipe_skip};
+
+    #[test]
+    fn switches_default_off_and_parse_opt_in_values() {
+        assert!(!parse_compile_async(None));
+        assert!(!parse_compile_async(Some("0")));
+        assert!(parse_compile_async(Some("1")));
+        assert!(parse_compile_async(Some("on")));
+
+        assert_eq!(parse_pipe_skip(None), 0);
+        assert_eq!(parse_pipe_skip(Some("0")), 0);
+        assert_eq!(parse_pipe_skip(Some("colour")), 1);
+        assert_eq!(parse_pipe_skip(Some("color")), 1);
+        assert_eq!(parse_pipe_skip(Some("wide")), 2);
+
+        assert!(!parse_mesh_warm(None));
+        assert!(!parse_mesh_warm(Some("0")));
+        assert!(parse_mesh_warm(Some("1")));
+    }
+
+    #[test]
+    fn cull_chain_names_are_detected_and_normal_shaders_are_not() {
+        assert_eq!(
+            cull_program_name(b"\0\x01cull:PS_DownsampleMinDepth_a56bfb9c_Wrapped\0"),
+            Some("cull:PS_DownsampleMinDepth_a56bfb9c")
+        );
+        assert!(is_cull_chain_name("cull:PS_DownsampleMinDepth_a56bfb9c"));
+        assert!(is_cull_chain_name("CS_BatchCullMeshlets_12345678"));
+        assert!(is_cull_chain_name("CS_Visibility"));
+        assert!(!is_cull_chain_name("default:PS_OpaqueStandard_12345678"));
     }
 }

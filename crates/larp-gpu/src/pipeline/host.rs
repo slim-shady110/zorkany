@@ -46,6 +46,28 @@ unsafe impl Send for GraphicsState {}
 // SAFETY: as above.
 unsafe impl Sync for GraphicsState {}
 
+impl GraphicsState {
+    /// Whether a draw with this state writes depth or stencil (depth test on
+    /// with a write mask, or stencil on with a write mask).
+    pub(crate) fn writes_depth_or_stencil(&self) -> bool {
+        let d = &self.depth;
+        (d.DepthEnable.as_bool() && d.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO)
+            || (d.StencilEnable.as_bool() && d.StencilWriteMask != 0)
+    }
+
+    /// Whether draws with this state are a full-screen pass (no vertex input,
+    /// no depth/stencil test, at least one render target, triangle topology).
+    /// Full-screen passes fill buffers read by later passes/frames and are
+    /// never skipped by `LARP_COMPILE_ASYNC` / `LARP_PIPE_SKIP`.
+    pub(crate) fn screen_pass(&self) -> bool {
+        self.inputs.is_empty()
+            && (self.depth_format == DXGI_FORMAT_UNKNOWN
+                || (!self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool()))
+            && self.targets.NumRenderTargets > 0
+            && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+    }
+}
+
 impl Default for GraphicsState {
     fn default() -> Self {
         let target = D3D12_RENDER_TARGET_BLEND_DESC {

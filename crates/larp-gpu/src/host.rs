@@ -9294,9 +9294,17 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for (shadow, _) in &declared {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(Pool::Copies, crate::shadow::card_hash_bytes(size))?;
+                let hash_bytes = crate::shadow::card_hash_bytes(size);
+                if let Some(slot) = crate::pack::take_before(hash_bytes, |chunk_bytes| {
+                    let chunk = self.uav_buffer(Pool::Copies, chunk_bytes)?;
+                    name(&chunk, || "packed card hash chunk (LARP_PACK_SMALL)".into());
+                    Some(chunk)
+                }) {
+                    return Some(crate::shadow::BeforeHash::Packed(slot));
+                }
+                let before = self.uav_buffer(Pool::Copies, hash_bytes)?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
-                Some(before)
+                Some(crate::shadow::BeforeHash::Own(before))
             }) {
                 whole.push(shadow.clone());
                 if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
@@ -9386,7 +9394,7 @@ impl Host {
                         list.SetComputeRootSignature(&work.root);
                         list.SetPipelineState(&work.pso);
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(2, before.gpu_address());
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
@@ -9532,7 +9540,7 @@ impl Host {
                         let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }];
                         list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(2, before.gpu_address());
                         list.Dispatch(r.span.pieces, 1, 1);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }

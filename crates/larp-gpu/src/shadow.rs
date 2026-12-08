@@ -177,6 +177,25 @@ fn grid_start(offset: u64, element: u64, lead: u64) -> Option<u64> {
     above.chain(below).find(|&from| from <= at && (at - from).is_multiple_of(element))
 }
 
+/// Storage for a card copy's 16-byte-per-piece hashes (`Card::before`): either
+/// a dedicated committed UAV buffer or a slot inside `crate::pack`'s shared
+/// 4 MiB UAV chunks (`LARP_PACK_SMALL`).
+#[derive(Clone)]
+pub(crate) enum BeforeHash {
+    Own(ID3D12Resource),
+    Packed(crate::pack::Slot),
+}
+
+impl BeforeHash {
+    pub(crate) fn gpu_address(&self) -> u64 {
+        match self {
+            // SAFETY: `GetGPUVirtualAddress` is a plain read on a valid buffer.
+            Self::Own(res) => unsafe { res.GetGPUVirtualAddress() },
+            Self::Packed(slot) => slot.gpu(),
+        }
+    }
+}
+
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
 struct Card {
@@ -188,7 +207,7 @@ struct Card {
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
     /// the card, after each submission that declares some.
-    before: Mutex<Option<ID3D12Resource>>,
+    before: Mutex<Option<BeforeHash>>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
@@ -253,6 +272,32 @@ const CARD_LEAST: u64 = 1 << 20;
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
 
+/// Parses `LARP_CARD_COPIES_MB` (opt-in override for [`CARD_MOST`]; stock
+/// 1024 MiB default is kept even under `LARP_AUTO_4GB` so active city scenes
+/// using ~650 MiB of card copies do not thrash over PCIe). `0` disables card
+/// copies; positive values specify MiB (clamped to at most 4096 MiB).
+fn parse_card_copies_bytes(value: Option<&str>) -> u64 {
+    match value.map(str::trim).and_then(|v| v.parse::<u64>().ok()) {
+        Some(mb) => mb.min(4096) << 20,
+        None => CARD_MOST,
+    }
+}
+
+fn card_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let raw = std::env::var("LARP_CARD_COPIES_MB").ok();
+        let bytes = parse_card_copies_bytes(raw.as_deref());
+        if raw.is_some() {
+            tracing::info!(
+                card_copies_mb = bytes >> 20,
+                "shadow: card-local title-buffer copy cap overridden via LARP_CARD_COPIES_MB"
+            );
+        }
+        bytes
+    })
+}
+
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -289,8 +334,8 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
-    if size < least || size >= 1 << 30 {
+    let (least, most) = (CARD_LEAST, card_most());
+    if size < least || size >= 1 << 30 || most == 0 {
         return None;
     }
     let host = host()?;
@@ -342,6 +387,30 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+
+/// Parses `LARP_WINDOWS_MAPPED_MB` (opt-in override for [`WINDOW_MAPPED_MOST`],
+/// stock 4096 MiB default). `0` disables card-mapped windows.
+fn parse_windows_mapped_bytes(value: Option<&str>) -> u64 {
+    match value.map(str::trim).and_then(|v| v.parse::<u64>().ok()) {
+        Some(mb) => mb.min(8192) << 20,
+        None => WINDOW_MAPPED_MOST,
+    }
+}
+
+fn window_mapped_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let raw = std::env::var("LARP_WINDOWS_MAPPED_MB").ok();
+        let bytes = parse_windows_mapped_bytes(raw.as_deref());
+        if raw.is_some() {
+            tracing::info!(
+                windows_mapped_mb = bytes >> 20,
+                "shadow: card-mapped window cap overridden via LARP_WINDOWS_MAPPED_MB"
+            );
+        }
+        bytes
+    })
+}
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
@@ -404,8 +473,9 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    let most = window_mapped_most();
+    let room = most > 0 && crate::cardmem::may_place(size);
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > most {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -1503,8 +1573,11 @@ impl Drop for Shadow {
         }
         if let Some(card) = &mut self.card {
             CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
-            if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+            if let Some(before) = card.before.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
+                if let BeforeHash::Packed(slot) = before {
+                    crate::pack::retire_slot(slot);
+                }
             }
         }
     }
@@ -3182,7 +3255,7 @@ impl Shadow {
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
     /// card side's bytes from before if made yet, and their size.
-    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
+    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<BeforeHash>, u64)> {
         let card = self.card.as_ref()?;
         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Some((&card.staging, before, card.size))
@@ -3193,7 +3266,7 @@ impl Shadow {
     /// Whether one was made now: the caller fills it, whole, from the
     /// card's side before the submission's lists run. Without one (no
     /// memory) every piece of a declared range is fetched.
-    pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> bool {
+    pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<BeforeHash>) -> bool {
         let Some(card) = &self.card else {
             return false;
         };
@@ -5222,5 +5295,19 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+
+    #[test]
+    fn card_and_window_caps_default_to_stock_and_honor_opt_in_overrides() {
+        assert_eq!(super::parse_card_copies_bytes(None), super::CARD_MOST);
+        assert_eq!(super::parse_card_copies_bytes(Some("")), super::CARD_MOST);
+        assert_eq!(super::parse_card_copies_bytes(Some("0")), 0);
+        assert_eq!(super::parse_card_copies_bytes(Some("640")), 640 << 20);
+        assert_eq!(super::parse_card_copies_bytes(Some("99999")), 4096 << 20);
+
+        assert_eq!(super::parse_windows_mapped_bytes(None), super::WINDOW_MAPPED_MOST);
+        assert_eq!(super::parse_windows_mapped_bytes(Some("0")), 0);
+        assert_eq!(super::parse_windows_mapped_bytes(Some("512")), 512 << 20);
+        assert_eq!(super::parse_windows_mapped_bytes(Some("99999")), 8192 << 20);
     }
 }

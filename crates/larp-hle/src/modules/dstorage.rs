@@ -1311,7 +1311,10 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
 /// `tables`, else zlib. Returns the bytes it produced.
 fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
+        Some(tables) => stats::timed(Phase::Unpack, || match fast_bcpack() {
+            Some(fast) => larp_formats::bcpack_fast::decode(bc, source, out, fast),
+            None => bcpack::decode(bc, source, out, tables),
+        })
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
         None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
@@ -1386,6 +1389,34 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
             Err(E_NOTIMPL)
         }
     }
+}
+
+/// `LARP_BCPACK_AVX2=1` (opt-in, default OFF; ported from dsvk/bandaid):
+/// decodes BCPack texture streams with `larp_formats::bcpack_fast` (AVX2 lanes
+/// where supported, scalar fallback otherwise; byte-for-byte identical output).
+fn fast_bcpack() -> Option<&'static larp_formats::bcpack_fast::Tables> {
+    static TABLES: OnceLock<Option<larp_formats::bcpack_fast::Tables>> = OnceLock::new();
+    TABLES
+        .get_or_init(|| {
+            if !std::env::var("LARP_BCPACK_AVX2").is_ok_and(|v| v.trim() == "1") {
+                return None;
+            }
+            let avx2 = std::is_x86_feature_detected!("avx2");
+            match larp_formats::bcpack_fast::Tables::builtin() {
+                Ok(t) => {
+                    tracing::info!(
+                        lanes = if avx2 { "AVX2" } else { "scalar (no AVX2 on this processor)" },
+                        "dstorage: BCPack AVX2 fast decoder active (LARP_BCPACK_AVX2=1)"
+                    );
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!("dstorage: LARP_BCPACK_AVX2=1 tables failed to parse ({e}): falling back to stock bcpack");
+                    None
+                }
+            }
+        })
+        .as_ref()
 }
 
 /// The tables larp ships with.

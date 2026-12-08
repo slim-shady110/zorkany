@@ -603,6 +603,7 @@ fn max_resident_pipelines() -> Option<usize> {
 
 static LRU_CLOCK: AtomicU64 = AtomicU64::new(1);
 static EVICTED_GRAPHICS: AtomicU64 = AtomicU64::new(0);
+static GRAPHICS_LRU_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static GRAPHICS_LRU: std::sync::LazyLock<Mutex<HashMap<usize, Weak<Pending>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -611,7 +612,7 @@ fn next_lru_tick() -> u64 {
 }
 
 fn graphics_lru_len() -> usize {
-    GRAPHICS_LRU.lock().unwrap_or_else(|e| e.into_inner()).len()
+    GRAPHICS_LRU_LEN.load(Ordering::Relaxed)
 }
 
 /// Registers a newly resident graphics pipeline in the bounded LRU and evicts
@@ -627,6 +628,7 @@ fn register_and_evict_graphics_lru(current: &Arc<Pending>) {
         let mut lru = GRAPHICS_LRU.lock().unwrap_or_else(|e| e.into_inner());
         lru.insert(current_id, Arc::downgrade(current));
         if lru.len() <= cap {
+            GRAPHICS_LRU_LEN.store(lru.len(), Ordering::Relaxed);
             return;
         }
         // Prune dead weak entries first.
@@ -651,6 +653,7 @@ fn register_and_evict_graphics_lru(current: &Arc<Pending>) {
                 out.push(p);
             }
         }
+        GRAPHICS_LRU_LEN.store(lru.len(), Ordering::Relaxed);
         out
     };
     for victim in victims {

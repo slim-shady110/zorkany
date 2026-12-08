@@ -563,7 +563,10 @@ fn refresh_drawn_commit_guard() {
 }
 
 /// Default bounded LRU cap for resident graphics pipelines on <= 4 GB GPUs.
-const DEFAULT_4GB_MAX_RESIDENT_PIPELINES: usize = 500;
+/// Raised from 500 to 1500 after Run 17 showed outdoor city frames actively
+/// use ~700-1,100 distinct graphics pipelines per frame (capping at 500 caused
+/// per-frame LRU thrashing, evicting even the present composite PSO).
+const DEFAULT_4GB_MAX_RESIDENT_PIPELINES: usize = 1500;
 
 fn parse_max_resident_pipelines(value: Option<&str>, auto_4gb: bool) -> Option<usize> {
     match value.map(str::trim) {
@@ -3784,7 +3787,7 @@ mod max_resident_pipelines_tests {
     use super::{DEFAULT_4GB_MAX_RESIDENT_PIPELINES, parse_max_resident_pipelines};
 
     #[test]
-    fn defaults_to_500_on_4gb_and_unlimited_on_larger_cards() {
+    fn defaults_to_1500_on_4gb_and_unlimited_on_larger_cards() {
         assert_eq!(
             parse_max_resident_pipelines(None, true),
             Some(DEFAULT_4GB_MAX_RESIDENT_PIPELINES)

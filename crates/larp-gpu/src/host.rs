@@ -3386,7 +3386,7 @@ pub fn auto_4gb() -> bool {
         if on {
             tracing::info!(
                 vram_mb = vram.unwrap_or(0),
-                "4 GB hardware profile active (LARP_AUTO_4GB=0 disables): default card_budget=2250 MB, stream_budget=2000 MB, max_resident_pipelines=500, texheap_block_mb=16, buffer_heap_mb=32"
+                "4 GB hardware profile active (LARP_AUTO_4GB=0 disables): default card_budget=2250 MB, stream_budget=2000 MB, max_resident_pipelines=1500, texheap_block_mb=16, buffer_heap_mb=32"
             );
         }
         on

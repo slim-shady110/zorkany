@@ -1834,6 +1834,52 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+/// `LARP_TAKE_BLOCKS=0` disables 4 KiB dirty-block diffing on already-known
+/// pages of card-backed title buffer copies (on by default).
+///
+/// When a 64 KiB page of a card copy is written by the title after its initial
+/// copy, comparing 4 KiB blocks against `Card::staging` (host system memory)
+/// avoids copying and uploading unchanged 4 KiB blocks over PCIe and reduces
+/// GPU re-hashing work.
+fn parse_take_blocks(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        Some(v) if !v.is_empty() => {
+            v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        }
+        _ => true,
+    }
+}
+
+#[inline]
+fn take_blocks_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_take_blocks(std::env::var("LARP_TAKE_BLOCKS").ok().as_deref()))
+}
+
+/// Compares `src` against `dst` in `block_size`-byte chunks, copying only
+/// chunks that differ into `dst`, and returns coalesced `(start, end)` byte
+/// ranges (relative to `dst`) that actually changed.
+fn diff_blocks_into(src: &[u8], dst: &mut [u8], block_size: usize) -> Vec<(usize, usize)> {
+    debug_assert_eq!(src.len(), dst.len());
+    let mut changed: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    while at < src.len() {
+        let next = (at + block_size).min(src.len());
+        if src[at..next] != dst[at..next] {
+            dst[at..next].copy_from_slice(&src[at..next]);
+            match changed.last_mut() {
+                Some(last) if last.1 == at => last.1 = next,
+                _ => changed.push((at, next)),
+            }
+        }
+        at = next;
+    }
+    changed
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -3117,7 +3163,19 @@ impl Shadow {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
-        let (mut bytes, mut run) = (0, None);
+        let diff_known = self.card.is_some() && take_blocks_on();
+        // `(first_page, known_before)`: runs of already-known pages on card
+        // copies are diffed 4 KiB at a time; first-copy pages go up whole.
+        let (mut bytes, mut run): (usize, Option<(usize, bool)>) = (0, None);
+        let flush = |first: usize, end_page: usize, known: bool| {
+            let r_from = (first * PAGE).max(from);
+            let r_to = (end_page * PAGE).min(to);
+            if diff_known && known {
+                self.copy_changed_blocks(r_from, r_to)
+            } else {
+                self.copy(r_from, r_to)
+            }
+        };
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
@@ -3129,10 +3187,11 @@ impl Shadow {
             };
             let at = &mut copied[page - base];
             if *at == 0 || write > *at {
+                let known = *at != 0;
                 #[cfg(feature = "diagnostics")]
                 {
                     let (x, y) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
-                    crate::regions::why(x, y, if *at == 0 { crate::regions::Why::First } else { crate::regions::Why::Written });
+                    crate::regions::why(x, y, if !known { crate::regions::Why::First } else { crate::regions::Why::Written });
                     crate::askwhy::said(y - x);
                 }
                 // A page only partly in the range is copied in part: it
@@ -3141,16 +3200,62 @@ impl Shadow {
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
                     *at = now;
                 }
-                run.get_or_insert(page);
-            } else if let Some(first) = run.take() {
-                bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+                match run {
+                    Some((first, run_known)) if run_known != known && diff_known => {
+                        bytes += flush(first, page, run_known);
+                        run = Some((page, known));
+                    }
+                    None => run = Some((page, known)),
+                    Some(_) => {}
+                }
+            } else if let Some((first, run_known)) = run.take() {
+                bytes += flush(first, page, run_known);
             }
         }
         // Cut to the range: next to it shaders may be writing the copy.
-        if let Some(first) = run {
-            bytes += self.copy((first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+        if let Some((first, run_known)) = run {
+            bytes += flush(first, last + 1, run_known);
         }
         bytes
+    }
+
+    /// Copies only the 4 KiB blocks of `[from, to)` whose bytes differ from
+    /// `Card::staging` (`self.data`, host system memory), queuing only those
+    /// changed ranges for GPU upload (`LARP_TAKE_BLOCKS`).
+    fn copy_changed_blocks(&self, from: usize, to: usize) -> usize {
+        const BLOCK: usize = 4096;
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return 0;
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read(from, to);
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        SCRATCH.with(|buf| {
+            let mut scratch = buf.borrow_mut();
+            let mut total = 0usize;
+            let mut at = from;
+            while at < to {
+                let chunk_end = (at + PAGE).min(to);
+                let len = chunk_end - at;
+                scratch.resize(len, 0);
+                crate::host::copy_mapped(scratch.as_mut_ptr(), at as *const u8, len, false);
+                let base_off = at - start;
+                // SAFETY: `[base_off, base_off + len)` lies inside `self.data`
+                // (`Card::staging` in host system memory), and `from..to` is
+                // disjoint from in-flight shader writes (`Shadow::update`).
+                let dst = unsafe { std::slice::from_raw_parts_mut(self.data.add(base_off), len) };
+                for (a, b) in diff_blocks_into(&scratch[..len], dst, BLOCK) {
+                    self.card_changed(base_off + a, base_off + b);
+                    total += b - a;
+                }
+                at = chunk_end;
+            }
+            total
+        })
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
@@ -5309,5 +5414,29 @@ mod grid_start_tests {
         assert_eq!(super::parse_windows_mapped_bytes(Some("0")), 0);
         assert_eq!(super::parse_windows_mapped_bytes(Some("512")), 512 << 20);
         assert_eq!(super::parse_windows_mapped_bytes(Some("99999")), 8192 << 20);
+    }
+
+    #[test]
+    fn take_blocks_diffs_4k_blocks_and_coalesces_adjacent_changes() {
+        assert!(super::parse_take_blocks(None));
+        assert!(super::parse_take_blocks(Some("1")));
+        assert!(!super::parse_take_blocks(Some("0")));
+        assert!(!super::parse_take_blocks(Some("off")));
+
+        let mut src = vec![7u8; 6 * 4096];
+        let mut dst = vec![7u8; 6 * 4096];
+        // Unchanged -> no dirty ranges.
+        assert!(super::diff_blocks_into(&src, &mut dst, 4096).is_empty());
+
+        // Modify blocks 1, 2 (adjacent) and 4 (separate).
+        src[4096 + 10] = 9;
+        src[2 * 4096 + 20] = 11;
+        src[4 * 4096 + 4095] = 13;
+        let dirty = super::diff_blocks_into(&src, &mut dst, 4096);
+        assert_eq!(dirty, [(4096, 3 * 4096), (4 * 4096, 5 * 4096)]);
+        assert_eq!(dst, src);
+
+        // Second pass with no changes -> empty.
+        assert!(super::diff_blocks_into(&src, &mut dst, 4096).is_empty());
     }
 }

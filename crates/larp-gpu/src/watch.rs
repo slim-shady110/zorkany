@@ -90,7 +90,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     // Known views would fail the asking of every run they are in: left to
     // `writes`, which guards them.
     {
-        let g = guards();
+        let g = guards_read();
         let before = pieces.len();
         pieces.retain(|p| !known_view(&g, p.0));
         for _ in pieces.len()..before {
@@ -292,7 +292,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         &mut ahead,
         ranges,
         |first| {
-            if known_view(&guards(), first) {
+            if known_view(&guards_read(), first) {
                 crate::vmcalls::spared();
                 true
             } else {
@@ -468,7 +468,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // A known view: the asking would fail.
-    let view = known_view(&guards(), first);
+    let view = known_view(&guards_read(), first);
     if view {
         crate::vmcalls::spared();
     }
@@ -591,7 +591,7 @@ fn hot() -> Option<std::time::Duration> {
     })
 }
 
-static GUARDS: Mutex<Guards> = Mutex::new(Guards {
+static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     protected: BTreeSet::new(),
     clean: BTreeSet::new(),
     absent: BTreeSet::new(),
@@ -652,8 +652,65 @@ fn known_view(g: &Guards, block: usize) -> bool {
     g.views.contains(&block) || g.protected.contains(&block) || g.absent.contains(&block)
 }
 
-fn guards() -> std::sync::MutexGuard<'static, Guards> {
-    locked(&GUARDS, 0)
+/// `LARP_FAST_GUARD=0` disables the shared-read-lock clean-view fast path in
+/// [`guard`]. On by default so parallel `larp-wide-*` refresh workers checking
+/// clean view blocks do not serialize on an exclusive `GUARDS` lock.
+fn parse_fast_guard(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        Some(v) if !v.is_empty() => {
+            v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        }
+        _ => true,
+    }
+}
+
+#[inline]
+fn fast_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_fast_guard(std::env::var("LARP_FAST_GUARD").ok().as_deref()))
+}
+
+fn guards_read() -> std::sync::RwLockReadGuard<'static, Guards> {
+    let g = match GUARDS.try_read() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let started = std::time::Instant::now();
+            let _noted = crate::stall::doing(crate::stall::Doing::GuardsLock, 0);
+            let g = GUARDS.read().unwrap_or_else(|e| e.into_inner());
+            let us = started.elapsed().as_micros() as u64;
+            LOCK_WAITS[0].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+            if us >= 100 {
+                LOCK_WAITS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            g
+        }
+    };
+    crate::stall::took(0);
+    g
+}
+
+fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
+    let g = match GUARDS.try_write() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let started = std::time::Instant::now();
+            let _noted = crate::stall::doing(crate::stall::Doing::GuardsLock, 0);
+            let g = GUARDS.write().unwrap_or_else(|e| e.into_inner());
+            let us = started.elapsed().as_micros() as u64;
+            LOCK_WAITS[0].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+            if us >= 100 {
+                LOCK_WAITS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            g
+        }
+    };
+    crate::stall::took(0);
+    g
 }
 
 /// The write-watch journal, shared read lock taken.
@@ -703,35 +760,12 @@ fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
 /// 100 us or more.
 pub(crate) static LOCK_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// `lock`'s guard, the wait counted in [`LOCK_WAITS`] (`which`: 0 the
-/// guards, 1 the journal) when it is not free at once.
-fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'static, T> {
-    let g = match lock.try_lock() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let started = std::time::Instant::now();
-            let what = if which == 0 { crate::stall::Doing::GuardsLock } else { crate::stall::Doing::JournalLock };
-            let _noted = crate::stall::doing(what, 0);
-            let g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let us = started.elapsed().as_micros() as u64;
-            LOCK_WAITS[which].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
-            if us >= 100 {
-                LOCK_WAITS[2 + which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            g
-        }
-    };
-    crate::stall::took(which);
-    g
-}
-
 /// For [`crate::stall`]: whether the guards' lock and the journal's are
 /// held now, and what can be seen without waiting (reads in place and
 /// changes of mapping).
 pub(crate) fn locks_state() -> (bool, bool, String) {
     let mut text = String::new();
-    let guards_held = matches!(GUARDS.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+    let guards_held = matches!(GUARDS.try_write(), Err(std::sync::TryLockError::WouldBlock));
     let journal_held = matches!(JOURNAL.try_write(), Err(std::sync::TryLockError::WouldBlock));
     match SPANS.try_lock() {
         Ok(s) => {
@@ -798,6 +832,15 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // pages: 0.6 ms for the title's 174 MB heap, 16 times a frame, and most
     // of the 68 ms a frame of "guards".
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    // Shared-read-lock fast path (`LARP_FAST_GUARD`, default ON): nearly all
+    // blocks queried per frame are already known views and wholly clean, so
+    // parallel refresh workers can answer without taking an exclusive write lock.
+    if fast_guard() && HANDLER_INSTALLED.load(Ordering::Acquire) {
+        let g = guards_read();
+        if g.views.contains(&first) && first_missing(&g.clean, first, last) == last {
+            return Some(Vec::new());
+        }
+    }
     let mut g = guards();
     let mut in_views = g.views.contains(&first);
     if !in_views && !g.protected.contains(&first) && !g.absent.contains(&first) {
@@ -1038,7 +1081,7 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
         return 3;
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    let g = match GUARDS.try_lock() {
+    let g = match GUARDS.try_read() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return 1,
@@ -2493,5 +2536,14 @@ mod tests {
             ROUNDS * queries.len(),
             old_ahead_ms / new_ahead_ms
         );
+    }
+
+    #[test]
+    fn fast_guard_defaults_on_and_honors_zero() {
+        assert!(parse_fast_guard(None));
+        assert!(parse_fast_guard(Some("")));
+        assert!(parse_fast_guard(Some("1")));
+        assert!(!parse_fast_guard(Some("0")));
+        assert!(!parse_fast_guard(Some("off")));
     }
 }

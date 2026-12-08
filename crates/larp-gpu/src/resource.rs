@@ -3480,10 +3480,10 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
     Some(out)
 }
 
-/// `LARP_TEXTURE_SUPERSEDED` (default ON under `LARP_AUTO_4GB`, OFF on >= 8 GB
-/// cards; `0`/`off` disables, `1` forces on): retires host copies of placed
-/// textures whose address has been reused for a different shape once idle.
-fn superseded_for(value: Option<&str>, auto_4gb: bool) -> bool {
+/// `LARP_TEXTURE_SUPERSEDED` (opt-in, default OFF even under `LARP_AUTO_4GB`;
+/// `1` enables): retires host copies of placed textures whose address has been
+/// reused for a different shape once idle.
+fn superseded_for(value: Option<&str>, _auto_4gb: bool) -> bool {
     match value.map(str::trim) {
         Some(v) if !v.is_empty() => {
             v != "0"
@@ -3491,7 +3491,7 @@ fn superseded_for(value: Option<&str>, auto_4gb: bool) -> bool {
                 && !v.eq_ignore_ascii_case("false")
                 && !v.eq_ignore_ascii_case("no")
         }
-        _ => auto_4gb,
+        _ => false,
     }
 }
 
@@ -4567,11 +4567,12 @@ mod resource_desc1_tests {
 
     #[test]
     fn superseded_policy_respects_auto_4gb_and_overrides() {
-        assert!(superseded_for(None, true));
+        assert!(!superseded_for(None, true));
         assert!(!superseded_for(None, false));
         assert!(!superseded_for(Some("0"), true));
         assert!(!superseded_for(Some("off"), true));
         assert!(superseded_for(Some("1"), false));
+        assert!(superseded_for(Some("1"), true));
     }
 
     #[test]

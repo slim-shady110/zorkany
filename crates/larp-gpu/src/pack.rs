@@ -21,7 +21,7 @@ const CLASSES: usize = (MOST / LEAST).trailing_zeros() as usize + 1;
 /// Shared chunk size (4 MiB).
 pub(crate) const CHUNK: u64 = 4 << 20;
 
-pub(crate) fn parse_on(value: Option<&str>, auto_4gb: bool) -> bool {
+pub(crate) fn parse_on(value: Option<&str>, _auto_4gb: bool) -> bool {
     match value.map(str::trim) {
         Some(v) if !v.is_empty() => {
             v != "0"
@@ -29,7 +29,7 @@ pub(crate) fn parse_on(value: Option<&str>, auto_4gb: bool) -> bool {
                 && !v.eq_ignore_ascii_case("false")
                 && !v.eq_ignore_ascii_case("no")
         }
-        _ => auto_4gb,
+        _ => false,
     }
 }
 
@@ -190,12 +190,13 @@ mod tests {
     use super::{CHUNK, LEAST, MOST, Slab, class_bytes, class_of, parse_on};
 
     #[test]
-    fn parse_on_defaults_to_auto_4gb_and_honors_overrides() {
-        assert!(parse_on(None, true));
+    fn parse_on_defaults_off_and_honors_overrides() {
+        assert!(!parse_on(None, true));
         assert!(!parse_on(None, false));
         assert!(!parse_on(Some("0"), true));
         assert!(!parse_on(Some("off"), true));
         assert!(parse_on(Some("1"), false));
+        assert!(parse_on(Some("1"), true));
     }
 
     #[test]

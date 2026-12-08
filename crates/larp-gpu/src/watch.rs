@@ -652,9 +652,8 @@ fn known_view(g: &Guards, block: usize) -> bool {
     g.views.contains(&block) || g.protected.contains(&block) || g.absent.contains(&block)
 }
 
-/// `LARP_FAST_GUARD=0` disables the shared-read-lock clean-view fast path in
-/// [`guard`]. On by default so parallel `larp-wide-*` refresh workers checking
-/// clean view blocks do not serialize on an exclusive `GUARDS` lock.
+/// `LARP_FAST_GUARD=1` enables the shared-read-lock clean-view fast path in
+/// [`guard`] (opt-in, default OFF).
 fn parse_fast_guard(value: Option<&str>) -> bool {
     match value.map(str::trim) {
         Some(v) if !v.is_empty() => {
@@ -663,7 +662,7 @@ fn parse_fast_guard(value: Option<&str>) -> bool {
                 && !v.eq_ignore_ascii_case("false")
                 && !v.eq_ignore_ascii_case("no")
         }
-        _ => true,
+        _ => false,
     }
 }
 
@@ -2539,9 +2538,9 @@ mod tests {
     }
 
     #[test]
-    fn fast_guard_defaults_on_and_honors_zero() {
-        assert!(parse_fast_guard(None));
-        assert!(parse_fast_guard(Some("")));
+    fn fast_guard_defaults_off_and_honors_opt_in() {
+        assert!(!parse_fast_guard(None));
+        assert!(!parse_fast_guard(Some("")));
         assert!(parse_fast_guard(Some("1")));
         assert!(!parse_fast_guard(Some("0")));
         assert!(!parse_fast_guard(Some("off")));

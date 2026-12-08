@@ -1834,13 +1834,8 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
-/// `LARP_TAKE_BLOCKS=0` disables 4 KiB dirty-block diffing on already-known
-/// pages of card-backed title buffer copies (on by default).
-///
-/// When a 64 KiB page of a card copy is written by the title after its initial
-/// copy, comparing 4 KiB blocks against `Card::staging` (host system memory)
-/// avoids copying and uploading unchanged 4 KiB blocks over PCIe and reduces
-/// GPU re-hashing work.
+/// `LARP_TAKE_BLOCKS=1` enables 4 KiB dirty-block diffing on already-known
+/// pages of card-backed title buffer copies (opt-in, default OFF).
 fn parse_take_blocks(value: Option<&str>) -> bool {
     match value.map(str::trim) {
         Some(v) if !v.is_empty() => {
@@ -1849,7 +1844,7 @@ fn parse_take_blocks(value: Option<&str>) -> bool {
                 && !v.eq_ignore_ascii_case("false")
                 && !v.eq_ignore_ascii_case("no")
         }
-        _ => true,
+        _ => false,
     }
 }
 
@@ -5418,7 +5413,7 @@ mod grid_start_tests {
 
     #[test]
     fn take_blocks_diffs_4k_blocks_and_coalesces_adjacent_changes() {
-        assert!(super::parse_take_blocks(None));
+        assert!(!super::parse_take_blocks(None));
         assert!(super::parse_take_blocks(Some("1")));
         assert!(!super::parse_take_blocks(Some("0")));
         assert!(!super::parse_take_blocks(Some("off")));

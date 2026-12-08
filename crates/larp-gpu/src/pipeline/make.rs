@@ -562,13 +562,11 @@ fn refresh_drawn_commit_guard() {
     }
 }
 
-/// Default bounded LRU cap for resident graphics pipelines on <= 4 GB GPUs.
-/// Raised from 500 to 1500 after Run 17 showed outdoor city frames actively
-/// use ~700-1,100 distinct graphics pipelines per frame (capping at 500 caused
-/// per-frame LRU thrashing, evicting even the present composite PSO).
-const DEFAULT_4GB_MAX_RESIDENT_PIPELINES: usize = 1500;
-
-fn parse_max_resident_pipelines(value: Option<&str>, auto_4gb: bool) -> Option<usize> {
+/// Opt-in bounded LRU cap for resident graphics pipelines (`LARP_MAX_RESIDENT_PIPELINES`).
+/// Defaults to unlimited (`None`) even under `LARP_AUTO_4GB` so active outdoor
+/// scenes never hit LRU eviction thrashing; combine `LARP_KEEP_DRAWN_PIPELINES=0`
+/// with `LARP_COMPILE_ASYNC=1` instead.
+fn parse_max_resident_pipelines(value: Option<&str>, _auto_4gb: bool) -> Option<usize> {
     match value.map(str::trim) {
         Some(v) if !v.is_empty() => {
             if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | "unlimited") {
@@ -577,7 +575,7 @@ fn parse_max_resident_pipelines(value: Option<&str>, auto_4gb: bool) -> Option<u
                 v.parse::<usize>().ok().filter(|&n| n > 0)
             }
         }
-        _ => auto_4gb.then_some(DEFAULT_4GB_MAX_RESIDENT_PIPELINES),
+        _ => None,
     }
 }
 
@@ -3787,14 +3785,11 @@ mod leave_out_tests {
 
 #[cfg(test)]
 mod max_resident_pipelines_tests {
-    use super::{DEFAULT_4GB_MAX_RESIDENT_PIPELINES, parse_max_resident_pipelines};
+    use super::parse_max_resident_pipelines;
 
     #[test]
-    fn defaults_to_1500_on_4gb_and_unlimited_on_larger_cards() {
-        assert_eq!(
-            parse_max_resident_pipelines(None, true),
-            Some(DEFAULT_4GB_MAX_RESIDENT_PIPELINES)
-        );
+    fn defaults_to_unlimited_and_honors_explicit_cap() {
+        assert_eq!(parse_max_resident_pipelines(None, true), None);
         assert_eq!(parse_max_resident_pipelines(None, false), None);
         assert_eq!(parse_max_resident_pipelines(Some("0"), true), None);
         assert_eq!(parse_max_resident_pipelines(Some("off"), true), None);

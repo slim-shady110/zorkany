@@ -877,18 +877,21 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
             return None;
         }
         let skip_mode = pipe_skip_mode();
-        if skip_mode != 0 && !cull && !p.lasting() && p.stores_known_none() {
-            if let Some(g) = graphics {
-                let can_skip = if !g.writes_depth_or_stencil() {
-                    true
-                } else {
-                    skip_mode == 2 && !g.screen_pass()
-                };
-                if can_skip {
-                    note_async_skip(p, frame);
-                    bump_requested(p);
-                    return None;
-                }
+        if skip_mode != 0
+            && !cull
+            && !p.lasting()
+            && p.stores_known_none()
+            && let Some(g) = graphics
+        {
+            let can_skip = if !g.writes_depth_or_stencil() {
+                true
+            } else {
+                skip_mode == 2 && !g.screen_pass()
+            };
+            if can_skip {
+                note_async_skip(p, frame);
+                bump_requested(p);
+                return None;
             }
         }
         match budgeted_wait(

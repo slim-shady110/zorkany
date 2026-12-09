@@ -574,7 +574,7 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     // instance arrays are written before the build reads them.
     if let Some(made) = crate::heaps::buffer(
         &host.device,
-        crate::heaps::Kind::Card,
+        crate::heaps::Kind::CardRayTracing,
         crate::hostmem::Pool::RayTracing,
         size.max(256).next_multiple_of(256),
         state,
@@ -605,6 +605,8 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     match r {
         Ok(()) => made.inspect(|b| {
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
+            // As the ray tracing heaps (`heaps::Kind::CardRayTracing`).
+            crate::residency::set_resource(&host.device, b, crate::residency::Priority::Elevated);
             crate::host::note_buffer(what, b, size);
         }),
         Err(e) => {

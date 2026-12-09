@@ -1,9 +1,10 @@
 // The layer's use of D3D12 Memory Allocator (D3D12MemAlloc.h, D3D12MemAlloc.cpp: AMD's, v3.3.0, as
 // released; LICENSE.txt, NOTICES.txt), as C functions for `larp_gpu::texheap`.
 //
-// A texture is placed in a piece of a heap of one of three pools of the allocator's: by what the heap
+// A texture is placed in a piece of a heap of one of four pools of the allocator's: by what the heap
 // may hold (textures that are targets, and those that are not: as the lowest heap tier wants them),
-// and the textures placed on 4 KiB apart from the others (below).
+// the textures placed on 4 KiB apart from the others (below), and the textures shaders write apart
+// from the read-only ones (residency, below).
 // The pools have a fixed heap size. That is what keeps the allocator's own budget rule out: in its
 // default pools, and in a pool that sizes its heaps itself, an allocation made while the process is
 // over the system's budget gets a heap of its own before the heaps there are looked at
@@ -21,15 +22,28 @@
 //
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
+//
+// Residency: each pool's heaps take the WDDM residency priority the caller gives for that pool
+// (`POOL_DESC::ResidencyPriority`, 0 for none), so a pool holds one class: the targets the title
+// placed, its textures shaders write (a pool of their own, UNORDERED_ACCESS without being a target),
+// and the read-only textures it streams, which on a small card are what the system should move off
+// the card first (`larp_gpu::residency`). A texture larger than a heap gets a heap of its own from the
+// allocator's default pools, which take no priority: the one of its class is set on that heap here.
 #include "D3D12MemAlloc.h"
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
 
+// The pools, by index: [0] textures that are no targets and shaders do not write, [1] targets,
+// [2] textures placed on 4 KiB that are no targets and shaders do not write, [3] textures shaders
+// write that are no targets (either alignment).
+static const int POOLS = 4;
+
 struct Heaps {
     D3D12MA::Allocator* allocator;
-    // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
-    D3D12MA::Pool* pools[3];
+    D3D12MA::Pool* pools[POOLS];
+    // Each pool's residency priority (0: none), also set on a heap of one texture of its class.
+    INT32 priority[POOLS];
     UINT64 block;
 };
 
@@ -37,8 +51,17 @@ static D3D12_HEAP_FLAGS holds(int target) {
     return target ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
 }
 
-// The allocator and its pools of heaps of `block` bytes.
-extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) {
+// The pool a texture of `flags` is placed in (the indexes above).
+static int pool_of(D3D12_RESOURCE_FLAGS flags, bool on_small) {
+    if (flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) return 1;
+    if (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) return 3;
+    return on_small ? 2 : 0;
+}
+
+// The allocator and its pools of heaps of `block` bytes; `priority` holds each pool's residency
+// priority (`POOLS` values, 0 for none).
+extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
+                                          const INT32* priority, Heaps** heaps) {
     *heaps = nullptr;
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
@@ -47,12 +70,14 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
     Heaps made = {};
     made.block = block;
+    for (int i = 0; i < POOLS; ++i) made.priority[i] = priority[i];
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
-    for (int i = 0; SUCCEEDED(hr) && i < 3; ++i) {
+    for (int i = 0; SUCCEEDED(hr) && i < POOLS; ++i) {
         D3D12MA::POOL_DESC pool = {};
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = block;
+        pool.ResidencyPriority = static_cast<D3D12_RESIDENCY_PRIORITY>(made.priority[i]);
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
     }
     if (FAILED(hr)) {
@@ -111,6 +136,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     *texture = nullptr;
     *how = 0;
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+    const int pool = pool_of(desc->Flags, on_small);
     D3D12MA::Allocation* piece = nullptr;
     HRESULT hr;
     if (info->SizeInBytes > heaps->block) {
@@ -120,9 +146,19 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
         hr = heaps->allocator->AllocateMemory(&own, info, &piece);
         *how = 2;
+        // The default pools take no priority: the heap of one texture takes its class's here.
+        if (SUCCEEDED(hr) && heaps->priority[pool] != 0 && piece->GetHeap()) {
+            ID3D12Device1* device1 = nullptr;
+            if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&device1)))) {
+                ID3D12Pageable* object = piece->GetHeap();
+                const D3D12_RESIDENCY_PRIORITY p = static_cast<D3D12_RESIDENCY_PRIORITY>(heaps->priority[pool]);
+                device1->SetResidencyPriority(1, &object, &p);
+                device1->Release();
+            }
+        }
     } else {
         D3D12MA::ALLOCATION_DESC in = {};
-        in.CustomPool = heaps->pools[on_small ? 2 : target];
+        in.CustomPool = heaps->pools[pool];
         in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (FAILED(hr) && !grow) {

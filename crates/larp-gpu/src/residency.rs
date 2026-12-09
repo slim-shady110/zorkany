@@ -12,15 +12,28 @@
 //! Microsoft's D3D12 guidance because it is not guaranteed on all systems):
 //!
 //! - [`Priority::Critical`] (`D3D12_RESIDENCY_PRIORITY_HIGH`, `0xA001_0000`):
-//!   committed render targets, depth-stencil textures and depth twins, frame
-//!   generation and sharpening surfaces, and card-local buffer heaps (`heaps::Kind::Card`).
+//!   committed render targets, depth-stencil textures and depth twins, the
+//!   title's placed render targets and depth (`crate::texheap`'s target pool),
+//!   the shared alias pool, frame generation and sharpening surfaces, and the
+//!   card-local buffer heaps of frame work (`heaps::Kind::Card`).
 //! - [`Priority::Elevated`] (`0x9000_0000`, midpoint between `NORMAL` and `HIGH`):
-//!   committed unordered-access textures, shader-writable card buffers, and
-//!   CPU-visible VRAM (`GPU_UPLOAD` / NVAPI CVV) allocations.
-//! - *(Untouched WDDM default `NORMAL`, `0x7800_0000`)*: read-only streamed and
-//!   sampled textures, so WDDM trims cold streamed textures before hot targets.
+//!   committed and placed unordered-access textures, shader-writable card
+//!   buffers, copies of memory the GPU owns (also those in `crate::ownedslab`'s
+//!   heaps), ray tracing's structure, positions and scratch memory
+//!   (`heaps::Kind::CardRayTracing`), and CPU-visible VRAM (`GPU_UPLOAD` /
+//!   NVAPI CVV) allocations.
+//! - *(Untouched WDDM default `NORMAL`, `0x7800_0000`)*: streamed geometry's
+//!   pieces (`heaps::Kind::CardGeometry`) and the title's committed sampled
+//!   texture objects; on cards over 4 GB also the title's placed read-only
+//!   textures.
 //! - [`Priority::Low`] (`D3D12_RESIDENCY_PRIORITY_LOW`, `0x5000_0000`):
-//!   system-memory upload, read-back, and shared staging heaps/buffers.
+//!   system-memory upload, read-back, and shared staging heaps/buffers; on a
+//!   card of 4 GB or less (`crate::host::auto_4gb`) also the title's placed
+//!   read-only (streamed) textures, so that under pressure WDDM moves cold
+//!   streamed textures off the card before targets, written buffers or
+//!   geometry. Before this order (Run 33 of the 4 GB tuning, 2026-12-09)
+//!   about 1 GB of streamed geometry sat at `HIGH` in the card buffer heaps,
+//!   above the title's placed targets at the default.
 //!
 //! Note: D3D12 requires `SetResidencyPriority` to be called on committed
 //! resources or on the owning `ID3D12Heap` (never on placed resources).
@@ -128,6 +141,34 @@ pub(crate) fn alias_pool() -> bool {
         tracing::info!(on, "residency: the shared alias pool's heaps at the render targets' priority (LARP_RESIDENCY_ALIAS_POOL)");
         on
     })
+}
+
+/// The raw value for an allocator that takes a priority itself (D3D12 Memory
+/// Allocator's `POOL_DESC::ResidencyPriority`): `0` leaves the WDDM default
+/// (`NORMAL`), as it does with tagging off.
+pub(crate) fn raw_or_unset(priority: Option<Priority>) -> i32 {
+    match priority {
+        Some(p) if enabled() => p.raw().0,
+        _ => 0,
+    }
+}
+
+/// The tier order in force, said once at the first use of the card's heaps.
+pub(crate) fn say_tiers(small_card: bool) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        if !enabled() {
+            return;
+        }
+        tracing::info!(
+            small_card,
+            "residency tiers: HIGH render targets, depth, alias pool, placed targets, frame-work card heaps; \
+             ELEVATED written buffers and textures, owned copies, ray tracing heaps; NORMAL streamed geometry, \
+             texture objects{}; LOW staging{}",
+            if small_card { "" } else { ", placed read-only textures" },
+            if small_card { ", placed read-only (streamed) textures (card of 4 GB or less)" } else { "" }
+        );
+    });
 }
 
 /// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a

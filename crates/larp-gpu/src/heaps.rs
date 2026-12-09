@@ -109,11 +109,15 @@ fn most_bytes() -> u64 {
     (heap_bytes() / 4).clamp(8 << 20, 32 << 20)
 }
 
-/// Where a buffer's memory is and how it is reached.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Where a buffer's memory is and how it is reached. The three kinds in the
+/// card's memory are the same memory in heaps of their own, so that each
+/// heap holds one residency class ([`Kind::priority`]): a heap's priority is
+/// every piece's in it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
 pub(crate) enum Kind {
-    /// The card's memory; shaders may write it.
+    /// The card's memory; shaders may write it: a frame's work (indirect
+    /// arguments).
     Card = 0,
     /// Upload memory, mapped for writing.
     Upload = 1,
@@ -122,12 +126,55 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
+    /// The card's memory for streamed geometry's pieces (`crate::sparse`,
+    /// `Class::Geometry`): the title's streamed data, which it asks for
+    /// again when it goes.
+    CardGeometry = 4,
+    /// The card's memory for ray tracing: structures, positions, scratch
+    /// and inputs (`crate::rt`, `crate::sparse`'s other classes).
+    CardRayTracing = 5,
 }
+
+/// How many [`Kind`]s there are.
+const KINDS: usize = 6;
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+        if self.on_card() { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+    }
+
+    fn on_card(self) -> bool {
+        matches!(self, Kind::Card | Kind::CardGeometry | Kind::CardRayTracing)
+    }
+
+    /// The kind of number `i` (`Kind as usize`).
+    fn of(i: usize) -> Option<Kind> {
+        [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardGeometry, Kind::CardRayTracing]
+            .get(i)
+            .copied()
+    }
+
+    /// The residency priority of its heaps (`crate::residency`): a frame's
+    /// work on the card at the targets' class, ray tracing's memory above the
+    /// default, streamed geometry at the default (`None`: no call), the PC's
+    /// heaps low.
+    pub(crate) fn priority(self) -> Option<crate::residency::Priority> {
+        use crate::residency::Priority;
+        match self {
+            Kind::Card => Some(Priority::Critical),
+            Kind::CardRayTracing => Some(Priority::Elevated),
+            Kind::CardGeometry => None,
+            Kind::Upload | Kind::ReadBack | Kind::Shared => Some(Priority::Low),
+        }
+    }
+
+    fn heap_name(self) -> &'static str {
+        match self {
+            Kind::CardGeometry => "a heap of placed buffers: streamed geometry",
+            Kind::CardRayTracing => "a heap of placed buffers: ray tracing",
+            _ => "a heap of placed buffers",
+        }
     }
 }
 
@@ -213,18 +260,13 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-]);
+static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([const { Pool { heaps: Vec::new(), refused: false } }; KINDS]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -269,7 +311,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_bytes(),
         Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::CardGeometry | Kind::CardRayTracing => {
+                D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+            }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -297,12 +341,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let heap_size = heap_bytes();
     crate::made::at("heap of placed buffers", heap_size);
     crate::hostmem::heap_of_pieces(kind.place(), heap_size);
-    crate::residency::set_heap(
-        device,
-        &heap,
-        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
-    );
-    crate::host::name(&heap, || "a heap of placed buffers".into());
+    if let Some(priority) = kind.priority() {
+        crate::residency::set_heap(device, &heap, priority);
+    }
+    crate::host::name(&heap, || kind.heap_name().into());
     let made = Heap {
         heap: heap.clone(),
         free: Free::first_taken(heap_size, len),
@@ -346,7 +388,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+        let place = Kind::of(kind).map_or(crate::hostmem::Place::Pc, Kind::place);
         crate::hostmem::heap_of_pieces_gone(place, heap_bytes());
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
@@ -553,6 +595,30 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each kind's heaps lie where its memory is and take one residency
+    /// class: streamed geometry no longer at the targets' class (Run 33 of the
+    /// 4 GB tuning), ray tracing above the default, frame work at the
+    /// targets', the PC's heaps low.
+    #[test]
+    fn each_kind_has_one_place_and_residency_class() {
+        use crate::hostmem::Place;
+        use crate::residency::Priority;
+        let all = (0..KINDS).map(|i| Kind::of(i).expect("a kind for every number")).collect::<Vec<_>>();
+        assert_eq!(Kind::of(KINDS), None);
+        for (i, k) in all.iter().enumerate() {
+            assert_eq!(*k as usize, i, "Kind::of is the inverse of `as usize`");
+        }
+        let card = |k: Kind| matches!(k.place(), Place::Card);
+        assert!(card(Kind::Card) && card(Kind::CardGeometry) && card(Kind::CardRayTracing));
+        assert!(!card(Kind::Upload) && !card(Kind::ReadBack) && !card(Kind::Shared));
+        assert_eq!(Kind::Card.priority(), Some(Priority::Critical));
+        assert_eq!(Kind::CardRayTracing.priority(), Some(Priority::Elevated));
+        assert_eq!(Kind::CardGeometry.priority(), None);
+        for k in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert_eq!(k.priority(), Some(Priority::Low));
+        }
+    }
 
     /// The default heap (more than 4 GB of VRAM) and its largest piece.
     const HEAP: u64 = DEFAULT_HEAP_MB << 20;

@@ -10,10 +10,11 @@
 //!
 //! The heaps and their pieces are D3D12 Memory Allocator's (`d3d12ma/`,
 //! built by `build.rs`), behind the functions here: heaps of [`BLOCK`]
-//! bytes in two pools of the layer's, by what they may hold
-//! (`d3d12ma/shim.cpp` has why the pools are the layer's and their heaps of
-//! one size), and a piece taken back when the host destroys the texture
-//! placed in it (the piece is the texture's private data).
+//! bytes in four pools of the layer's, by what they may hold and by
+//! residency class (`d3d12ma/shim.cpp` has why the pools are the layer's and
+//! their heaps of one size; [`pool_priorities`] the classes), and a piece
+//! taken back when the host destroys the texture placed in it (the piece is
+//! the texture's private data).
 //!
 //! Whether a heap may be made for a texture is the budget's word
 //! (`crate::cardmem::may_grow`): while the card's use with one more heap is
@@ -45,7 +46,13 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        priority: *const i32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -89,6 +96,19 @@ pub(crate) fn block_bytes() -> u64 {
     })
 }
 
+/// The residency priority of each of the shim's four pools (`d3d12ma/shim.cpp`
+/// `pool_of`: [0] read-only textures, [1] targets, [2] read-only textures on
+/// 4 KiB, [3] textures shaders write), and of a heap of one texture of that
+/// class: the title's placed targets at the targets' class, the textures it
+/// writes above the default, and its read-only (streamed) textures low on a
+/// card of 4 GB or less (`small_card`), at the default (`None`) on larger
+/// ones (`crate::residency`).
+fn pool_priorities(small_card: bool) -> [Option<crate::residency::Priority>; 4] {
+    use crate::residency::Priority;
+    let read_only = small_card.then_some(Priority::Low);
+    [read_only, Some(Priority::Critical), read_only, Some(Priority::Elevated)]
+}
+
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
 // SAFETY: D3D12 Memory Allocator's allocator is made for use from any
@@ -110,7 +130,11 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
                     let block = block_bytes();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
+                    let small_card = crate::host::auto_4gb();
+                    crate::residency::say_tiers(small_card);
+                    let priority = pool_priorities(small_card).map(crate::residency::raw_or_unset);
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, priority.as_ptr(), &mut allocator)
+                        .ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -217,7 +241,18 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_block_bytes;
+    use super::{parse_block_bytes, pool_priorities};
+    use crate::residency::Priority;
+
+    #[test]
+    fn placed_targets_rank_high_written_elevated_and_streamed_low_only_on_small_cards() {
+        // [0] read-only, [1] targets, [2] read-only on 4 KiB, [3] written.
+        assert_eq!(
+            pool_priorities(true),
+            [Some(Priority::Low), Some(Priority::Critical), Some(Priority::Low), Some(Priority::Elevated)]
+        );
+        assert_eq!(pool_priorities(false), [None, Some(Priority::Critical), None, Some(Priority::Elevated)]);
+    }
 
     #[test]
     fn adaptive_block_size_defaults_16mb_on_4gb_and_clamps_overrides() {

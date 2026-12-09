@@ -103,6 +103,16 @@ impl Class {
         }
     }
 
+    /// The heaps its chunks are cut from (`crate::heaps`), by residency class: streamed
+    /// geometry at the default, ray tracing's memory above it, apart from the frame work's
+    /// heaps at the targets' class (`crate::residency`).
+    fn heap_kind(self) -> crate::heaps::Kind {
+        match self {
+            Class::Positions | Class::Structures => crate::heaps::Kind::CardRayTracing,
+            Class::Geometry => crate::heaps::Kind::CardGeometry,
+        }
+    }
+
     /// The least tiled resources tier a buffer of it is reserved at: where nothing touches a
     /// chunk that is not mapped, the first; where a read or a late write may (module comment,
     /// the pieces' buffers), the second.
@@ -362,7 +372,7 @@ impl Sparse {
                 k.idle_at = None;
                 continue;
             }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
+            match crate::heaps::tiles(&host.device, self.class.heap_kind(), self.class.pool(), self.chunk) {
                 Some(tiles) => {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));
@@ -628,7 +638,17 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod span_tests {
-    use super::{round_up_to_chunk, span_chunks};
+    use super::{Class, round_up_to_chunk, span_chunks};
+
+    #[test]
+    fn streamed_geometry_and_ray_tracing_take_heaps_apart_from_frame_work() {
+        use crate::heaps::Kind;
+        assert_eq!(Class::Geometry.heap_kind(), Kind::CardGeometry);
+        assert_eq!(Class::Positions.heap_kind(), Kind::CardRayTracing);
+        assert_eq!(Class::Structures.heap_kind(), Kind::CardRayTracing);
+        // Not the targets' class any more (Run 33 of the 4 GB tuning).
+        assert_ne!(Class::Geometry.heap_kind().priority(), Kind::Card.priority());
+    }
 
     #[test]
     fn rounds_nonempty_width_without_overflow() {

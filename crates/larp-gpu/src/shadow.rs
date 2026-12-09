@@ -1773,6 +1773,13 @@ pub(crate) fn memory_line() {
         started.saturating_sub(finished),
         waiting,
     );
+    let [owned_live, owned_kept] = crate::ownedslab::figures();
+    tracing::info!(
+        "  copies of memory the GPU owns placed in shared heaps: {} MB alive in {} MB of heaps kept (a heap is made \
+         while kept stays within twice alive and 64 MB; past that a copy is committed on its own)",
+        owned_live >> 20,
+        owned_kept >> 20,
+    );
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
          held beside their table, {} of them {} MB shown by a view slot, {} let go so far {} MB",

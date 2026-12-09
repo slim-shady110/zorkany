@@ -32,7 +32,8 @@
 //! **Heaps go back.** A piece is taken from the fullest heap that has room
 //! for it, so that pieces gather in few heaps and the others empty. A heap
 //! with every piece free is released, but for one spare of each kind kept
-//! empty for the next buffers: made and let go every frame, they would
+//! empty for the next buffers (on a card of 4 GB or less not for the kinds
+//! that seldom churn: [`keeps_spare`]): made and let go every frame, they would
 //! otherwise make and release a heap at the boundary, also while the card's
 //! use is past the layer's target, where it stays on a small card. So
 //! memory the reserved buffers give back is the card's again, but for one
@@ -370,17 +371,31 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Whether an empty heap of `kind` is kept as its spare (module comment,
+/// "Heaps go back"). On a card of 4 GB or less (`small_card`) the frame
+/// work's heaps (the indirect arguments' buffer, which grows by doubling and
+/// is rarely let go) and streamed geometry's (whose chunks go back only after
+/// `crate::sparse`'s two idle seconds) keep none: a spare there is 32 MiB of
+/// the card held for a heap that is rarely made again soon. Ray tracing's
+/// heaps keep theirs: its scratch, decoded inputs and instance arrays are
+/// taken and let go every build, every frame, and would make and release a
+/// heap at the boundary without one. The PC's kinds keep theirs.
+fn keeps_spare(kind: Option<Kind>, small_card: bool) -> bool {
+    !(small_card && matches!(kind, Some(Kind::Card | Kind::CardGeometry)))
+}
+
 /// A piece free again: joined with the free pieces beside it. A heap it
-/// leaves empty is released unless it is its kind's spare (module comment,
-/// "Heaps go back").
+/// leaves empty is released unless it is its kind's spare ([`keeps_spare`]).
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
+    // Read before the lock (a first read probes the adapter).
+    let spare = keeps_spare(Kind::of(kind), crate::host::auto_4gb());
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && (!spare || other_empty()) {
             pool.heaps[heap].take()
         } else {
             None
@@ -617,6 +632,22 @@ mod tests {
         assert_eq!(Kind::CardGeometry.priority(), None);
         for k in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
             assert_eq!(k.priority(), Some(Priority::Low));
+        }
+    }
+
+    /// On a card of 4 GB or less the heaps that seldom churn keep no empty
+    /// spare; ray tracing's (every frame) and the PC's keep theirs, and every
+    /// kind keeps one on a larger card.
+    #[test]
+    fn small_cards_keep_spares_only_where_heaps_churn() {
+        assert!(!keeps_spare(Some(Kind::Card), true));
+        assert!(!keeps_spare(Some(Kind::CardGeometry), true));
+        assert!(keeps_spare(Some(Kind::CardRayTracing), true));
+        for k in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert!(keeps_spare(Some(k), true));
+        }
+        for i in 0..KINDS {
+            assert!(keeps_spare(Kind::of(i), false), "every kind keeps a spare on a larger card");
         }
     }
 

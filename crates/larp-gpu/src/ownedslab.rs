@@ -92,6 +92,13 @@ fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
 /// `live` bytes of copies alive and `kept` bytes of heaps kept.
+/// The bytes of placed copies alive and of the heaps kept for them, for the
+/// memory line (`crate::shadow::memory_line`): whether [`may_grow`]'s slack
+/// is ever reached, and how much of the card it holds.
+pub(crate) fn figures() -> [u64; 2] {
+    [COUNTS.live.load(Relaxed), COUNTS.kept.load(Relaxed)]
+}
+
 fn may_grow(live: u64, kept: u64, size: u64) -> bool {
     kept.saturating_add(HEAP)
         <= live

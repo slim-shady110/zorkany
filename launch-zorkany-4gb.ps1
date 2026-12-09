@@ -39,30 +39,35 @@ $env:LARP_CACHE_DIR = Join-Path $runtimeDir 'cache'
 $env:LARP_DATA_DIR  = Join-Path $runtimeDir 'data'
 $env:LARP_DLSS_PATH = Join-Path $runtimeBin 'dlss'
 $env:LARP_FSR_PATH  = Join-Path $runtimeBin 'fsr'
-# Run 20 isolated RTX 3050 tuned shader profile (Rank 1 + Rank 2 only; stock bin\shader-replace untouched):
+# Isolated RTX 3050 tuned shader profile (Rank 1 + Rank 2 over the stock set; stock bin\shader-replace untouched):
 $env:LARP_SHADER_REPLACE = Join-Path $repoRoot 'target\shader-replace-3050'
 $env:LARP_FRAME_RATE = "$FrameRate"
 $env:LARP_DS_TRIGGERS = '1'
 $env:LARP_PROMPTS = 'auto'
 $env:LARP_TRAINER = '1'
 
-# --- Zorkany-Larp Run 20 Profile (Commit 4 allocators + Zero-Stall Async Pipelines + AVX2 BCPack + Rank 1/2 Shaders) ---
+# --- Zorkany-Larp Run 25 baseline on v1.3.1-rc.2 (4 GB allocators + Async Pipelines (colour) + AVX2 BCPack + Rank 1/2 Shaders) ---
+# LARP_RESIDENCY_ALIAS_POOL is deliberately not set: v1.3.1-rc.2 turns it on by default on cards under 10 GiB
+# (the shared alias-pool heap kept at render-target priority, #4650). The clean-up above removes any inherited value.
+# LARP_SESSION_WATCH is left at its default (on): a once-a-minute fps / GPU wait / pool MB line in the log.
 $env:LARP_AUTO_4GB               = '1'    # 16 MiB texheap / 32 MiB buffer-heap + 128 MiB 4 GB reserve
 $env:LARP_TEXHEAP_BLOCK_MB       = '16'   # 16 MiB D3D12MA placed-texture blocks (down from 64 MiB)
 $env:LARP_BUFFER_HEAP_MB         = '32'   # 32 MiB buffer pool heaps (down from 64 MiB)
-$env:LARP_CARD_COPIES_MB         = '512'  # Shaves ~135 MB off title memory copies to stay < 4.1 GB VRAM
+$env:LARP_CARD_COPIES_MB         = '512'  # Proven -147 MB VRAM win to stay below the 4.2 GB WDDM cliff (0.0 ms GPU wait)
+$env:LARP_RT_POSITIONS_MB        = '192'  # Cap RT position scratch buffer at 192 MB (down from 512 MB default)
+$env:LARP_KEPT_MIPS_MB           = '128'  # Cap retained mip cache at 128 MB
 
-# Zero-stall async pipeline compilation + worker mesh pre-warming (keeps ~150 MB VRAM free, zero LRU thrash):
+# Zero-stall async pipeline compilation + worker mesh pre-warming ('colour' only skips 3D colour draws, never UI/pause menu):
 $env:LARP_KEEP_DRAWN_PIPELINES   = '0'
 $env:LARP_MAX_RESIDENT_PIPELINES = '0'
 $env:LARP_COMPILE_ASYNC          = '1'
-$env:LARP_PIPE_SKIP              = 'wide'
+$env:LARP_PIPE_SKIP              = 'colour'
 $env:LARP_MESH_WARM              = '1'
 
 # Faster DirectStorage BCPack texture decompression (AVX2, zero VRAM cost):
 $env:LARP_BCPACK_AVX2            = '1'
 
-# Flicker/eviction toggles kept OFF for Run 20:
+# Flicker/eviction toggles kept OFF:
 $env:LARP_TEXTURE_SUPERSEDED     = '0'
 $env:LARP_TEXTURE_AT_CACHE       = '0'
 $env:LARP_FAST_GUARD             = '0'
@@ -70,7 +75,7 @@ $env:LARP_TAKE_BLOCKS            = '0'
 $env:LARP_PACK_SMALL             = '0'
 $env:LARP_SEND_MOST_MB           = '0'
 
-# --- Opt-in flags (unset for Run 20) ---
+# --- Opt-in flags (unset) ---
 # $env:LARP_WINDOWS_MAPPED_MB    = '1024'
 # $env:LARP_RT_SKIP_DEAD         = '1'
 

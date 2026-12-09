@@ -38,6 +38,10 @@ memchr = "2.8.3"
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# libdeflate (MIT, built from C with `cc`) through `libdeflater` (Apache-2.0):
+# whole-buffer zlib decoding for DirectStorage (`LARP_INFLATE`, default on).
+# Pinned to 1.26.1 (matching Darner d3b96769; 1.27.0 requires MSVC `/std:c11`).
+libdeflater = "=1.26.1"
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"

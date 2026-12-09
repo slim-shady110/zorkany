@@ -308,5 +308,6 @@ mod on {
             take(&REFUSED)
         );
         store::report();
+        super::super::inflate_fast::report(seconds);
     }
 }

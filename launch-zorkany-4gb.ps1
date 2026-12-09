@@ -46,17 +46,19 @@ $env:LARP_DS_TRIGGERS = '1'
 $env:LARP_PROMPTS = 'auto'
 $env:LARP_TRAINER = '1'
 
-# --- Zorkany-Larp Run 27 on v1.3.1-rc.2 (4 GB allocators + Async Pipelines (colour) + AVX2 BCPack + Rank 1/2 Shaders) ---
-# --stream-budget 3200 (was 2000): every +0x2279daa trap in crashes.log had the title's TileHeap full at the budget we
-# set (1,122 auto or 2,000 MB); 3200 leaves it room below the title's own 3,977 MB Series S pool. Graphics come from
-# data\7952987A\settings.ini (the 70-option low profile restored from settings.ini.bak-low).
+# --- Zorkany-Larp verified 4 GB profile on v1.3.1-rc.2 (RTX 3050 Laptop 4 GB; Runs 34-36 collapse-free) ---
+# 4 GB allocators + residency hierarchy (07610a8) + async pipelines (colour) + AVX2 BCPack + Rank 1/2 shaders.
+# --stream-budget 3200: every +0x2279daa trap in crashes.log had the title's TileHeap full at the budget we set
+# (1,122 auto or 2,000 MB); 3200 leaves it room below the title's own 3,977 MB Series S pool, and lower budgets
+# (2600, 2900) starved streamed textures. Graphics come from data\7952987A\settings.ini (the 4 GB low profile with
+# DLSS quality, frame generation off and texture distances at half the title's; copy: settings.ini.bak-4gb-final).
 # LARP_RESIDENCY_ALIAS_POOL is deliberately not set: v1.3.1-rc.2 turns it on by default on cards under 10 GiB
 # (the shared alias-pool heap kept at render-target priority, #4650). The clean-up above removes any inherited value.
 # LARP_SESSION_WATCH is left at its default (on): a once-a-minute fps / GPU wait / pool MB line in the log.
-$env:LARP_AUTO_4GB               = '1'    # 16 MiB texheap / 32 MiB buffer-heap + 128 MiB 4 GB reserve
-$env:LARP_TEXHEAP_BLOCK_MB       = '16'   # 16 MiB D3D12MA placed-texture blocks (down from 64 MiB)
-$env:LARP_BUFFER_HEAP_MB         = '32'   # 32 MiB buffer pool heaps (down from 64 MiB)
-$env:LARP_CARD_COPIES_MB         = '512'  # Inert in Run 25 (no mirrored title-buffer copy made); kept so Run 27 changes only the stream budget
+$env:LARP_AUTO_4GB               = '1'    # 4 GB profile: small heaps, 128 MiB reserve, streamed textures at LOW residency
+$env:LARP_TEXHEAP_BLOCK_MB       = '8'    # 8 MiB placed-texture blocks (the minimum): ~80 MB less trapped free space than 16 (Run 36)
+$env:LARP_BUFFER_HEAP_MB         = '16'   # 16 MiB buffer pool heaps (the minimum), as above
+$env:LARP_CARD_COPIES_MB         = '512'  # Inert in this build (caps only mirrored title-buffer copies; Run 25 made none)
 $env:LARP_RT_POSITIONS_MB        = '192'  # Cap RT position scratch buffer at 192 MB (down from 512 MB default)
 $env:LARP_KEPT_MIPS_MB           = '128'  # Cap retained mip cache at 128 MB
 

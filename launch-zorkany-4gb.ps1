@@ -50,7 +50,7 @@ $env:LARP_CACHE_DIR = Join-Path $runtimeDir 'cache'
 $env:LARP_DATA_DIR  = Join-Path $runtimeDir 'data'
 $env:LARP_DLSS_PATH = Join-Path $runtimeBin 'dlss'
 $env:LARP_FSR_PATH  = Join-Path $runtimeBin 'fsr'
-# Isolated RTX 3050 tuned shader profile (Rank 1 + Rank 2 over the stock set; stock bin\shader-replace untouched):
+# Expanded RTX 3050 tuned shader profile (42 tuned + 44 stock DXIL; stock bin\shader-replace untouched):
 $env:LARP_SHADER_REPLACE = Join-Path $repoRoot 'target\shader-replace-3050'
 $env:LARP_FRAME_RATE = "$FrameRate"
 $env:LARP_DS_TRIGGERS = '1'

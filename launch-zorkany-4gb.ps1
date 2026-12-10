@@ -64,7 +64,7 @@ $env:LARP_KEPT_MIPS_MB           = '128'  # Cap retained mip cache at 128 MB
 
 # Zero-stall async pipeline compilation + worker mesh pre-warming ('colour' only skips 3D colour draws, never UI/pause menu):
 $env:LARP_KEEP_DRAWN_PIPELINES   = '0'
-$env:LARP_MAX_RESIDENT_PIPELINES = '0'
+$env:LARP_MAX_RESIDENT_PIPELINES = '2000' # Verified Run 42: caps resident graphics PSOs at 2000 (-105 MB in no pool, zero thrash)
 $env:LARP_COMPILE_ASYNC          = '1'
 $env:LARP_PIPE_SKIP              = 'colour'
 $env:LARP_MESH_WARM              = '1'

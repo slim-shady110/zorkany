@@ -48,7 +48,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 32] = [
+const RUNTIME_ONLY: [&str; 33] = [
     "LARP_AUTO_4GB",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
@@ -59,6 +59,7 @@ const RUNTIME_ONLY: [&str; 32] = [
     "LARP_MESH_WARM",
     "LARP_BCPACK_AVX2",
     "LARP_INFLATE",
+    "LARP_ALIAS_DIRECT",
     "LARP_TEXHEAP_BLOCK_MB",
     "LARP_BUFFER_HEAP_MB",
     "LARP_TEXTURE_SUPERSEDED",

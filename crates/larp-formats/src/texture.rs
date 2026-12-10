@@ -2384,14 +2384,14 @@ mod tests {
     #[test]
     fn parallel_row_band_detile_matches_tile_roundtrip() {
         // 2048x2048 RGBA8 = 16 MiB: crosses PARALLEL_MIN_BYTES and exercises row-band workers.
-        let d = desc(Dimension::Tex2d, [2048, 2048, 1], 1, 4, [1, 1], Swizzle::SW_64KB_S);
-        let layout = Layout::compute(d).unwrap();
+        let d = desc(Dimension::Tex2d, [2048, 2048, 1], 1, 4, 1, Swizzle::SW_64KB_S);
+        let layout = Layout::new(&d).unwrap();
         let row_pitch = 2048 * 4;
         let mut linear = vec![0u8; row_pitch * 2048];
         for (i, b) in linear.iter_mut().enumerate() {
             *b = (i.wrapping_mul(31) ^ (i >> 9)) as u8;
         }
-        let mut tiled = vec![0u8; layout.total_bytes as usize];
+        let mut tiled = vec![0u8; layout.size as usize];
         layout.tile(&mut tiled, 0, 0, &linear, row_pitch, 0).unwrap();
         let mut out = vec![0u8; linear.len()];
         layout.detile(&tiled, 0, 0, &mut out, row_pitch, 0).unwrap();

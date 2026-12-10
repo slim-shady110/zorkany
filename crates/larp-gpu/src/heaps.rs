@@ -64,9 +64,9 @@ const SMALL_4GB_HEAP_MB: u64 = 32;
 const STEP: u64 = 64 << 10;
 
 /// The piece a buffer of `size` bytes takes (whole 64 KiB steps); `None`
-/// where it is larger than [`most_bytes`] (the caller commits it).
-fn piece_len(size: u64) -> Option<u64> {
-    piece_len_up_to(size, most_bytes())
+/// where it is larger than [`most_bytes_for`] (the caller commits it).
+fn piece_len(kind: Kind, size: u64) -> Option<u64> {
+    piece_len_up_to(size, most_bytes_for(kind))
 }
 
 /// [`piece_len`] with the largest piece given (pure, for testing).
@@ -105,9 +105,36 @@ fn heap_bytes() -> u64 {
     })
 }
 
-/// Largest buffer cut from a pool heap (at most `heap_bytes() / 4`, clamped to 8..=32 MiB).
-fn most_bytes() -> u64 {
-    (heap_bytes() / 4).clamp(8 << 20, 32 << 20)
+/// Heap size for `Kind::CardGeometry` under `LARP_AUTO_4GB`: 4 MiB, 1:1 with
+/// `pieces::CHUNK` so a single surviving geometry chunk never pins 12 MiB of
+/// free holes inside a 16 MiB heap.
+const GEOMETRY_4GB_HEAP_BYTES: u64 = 4 << 20;
+
+/// Heap block size for `kind` given the configured pool `base_heap_bytes`
+/// (`LARP_BUFFER_HEAP_MB`) and `auto_4gb` flag. Only `Kind::CardGeometry`
+/// shrinks to 4 MiB on 4 GB cards; `Kind::Card`, `Kind::CardRayTracing`, and
+/// PC kinds keep `base_heap_bytes`.
+fn heap_bytes_for_kind(kind: Kind, base_heap_bytes: u64, auto_4gb: bool) -> u64 {
+    if auto_4gb && kind == Kind::CardGeometry {
+        GEOMETRY_4GB_HEAP_BYTES
+    } else {
+        base_heap_bytes
+    }
+}
+
+/// Largest buffer/tile piece cut from a pool heap of `kind` (pure, for tests).
+/// On 4 GB cards `Kind::CardGeometry` allows a full 4 MiB chunk inside its
+/// 4 MiB heap; all other kinds use `(base_heap_bytes / 4).clamp(8..=32 MiB)`.
+fn most_bytes_for_kind(kind: Kind, base_heap_bytes: u64, auto_4gb: bool) -> u64 {
+    if auto_4gb && kind == Kind::CardGeometry {
+        GEOMETRY_4GB_HEAP_BYTES
+    } else {
+        (base_heap_bytes / 4).clamp(8 << 20, 32 << 20)
+    }
+}
+
+fn most_bytes_for(kind: Kind) -> u64 {
+    most_bytes_for_kind(kind, heap_bytes(), crate::host::auto_4gb())
 }
 
 /// Where a buffer's memory is and how it is reached. The three kinds in the
@@ -181,12 +208,13 @@ impl Kind {
 
 struct Heap {
     heap: ID3D12Heap,
+    size: u64,
     free: Free,
 }
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free.empty(heap_bytes())
+        self.free.empty(self.size)
     }
 }
 
@@ -211,11 +239,14 @@ impl Free {
         }
     }
 
-    /// The first free piece at least `len` long: its offset and length.
+    /// The smallest free piece at least `len` long (best-fit, ties broken by
+    /// lowest offset): prevents 64 KiB RT structure chunks from splitting
+    /// 1 MiB position-pool holes.
     fn fit(&self, len: u64) -> Option<(u64, u64)> {
         self.pieces
             .iter()
-            .find(|&(_, &n)| n >= len)
+            .filter(|&(_, &n)| n >= len)
+            .min_by_key(|&(&at, &n)| (n, at))
             .map(|(&at, &n)| (at, n))
     }
 
@@ -309,8 +340,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let heap_size = heap_bytes_for_kind(kind, heap_bytes(), crate::host::auto_4gb());
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: heap_bytes(),
+        SizeInBytes: heap_size,
         Properties: match kind {
             Kind::Card | Kind::CardGeometry | Kind::CardRayTracing => {
                 D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
@@ -339,7 +371,6 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    let heap_size = heap_bytes();
     crate::made::at("heap of placed buffers", heap_size);
     crate::hostmem::heap_of_pieces(kind.place(), heap_size);
     if let Some(priority) = kind.priority() {
@@ -348,6 +379,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::host::name(&heap, || kind.heap_name().into());
     let made = Heap {
         heap: heap.clone(),
+        size: heap_size,
         free: Free::first_taken(heap_size, len),
     };
     let mut pools = pools();
@@ -404,7 +436,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = Kind::of(kind).map_or(crate::hostmem::Place::Pc, Kind::place);
-        crate::hostmem::heap_of_pieces_gone(place, heap_bytes());
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -485,7 +517,7 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
-    let len = piece_len(size)?;
+    let len = piece_len(kind, size)?;
     let (heap, number, at) = take(device, kind, len)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -586,7 +618,7 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > most_bytes() {
+    if len == 0 || !len.is_multiple_of(STEP) || len > most_bytes_for(kind) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -715,5 +747,40 @@ mod tests {
         assert_eq!(parse_heap_bytes(Some("64"), true), 64 << 20);
         assert_eq!(parse_heap_bytes(Some("8"), true), 16 << 20);
         assert_eq!(parse_heap_bytes(Some("256"), false), 128 << 20);
+    }
+
+    #[test]
+    fn card_geometry_uses_4mb_heaps_and_allows_full_4mb_piece_on_4gb() {
+        let base = 16 << 20;
+        assert_eq!(heap_bytes_for_kind(Kind::CardGeometry, base, true), 4 << 20);
+        assert_eq!(most_bytes_for_kind(Kind::CardGeometry, base, true), 4 << 20);
+        assert_eq!(
+            piece_len_up_to(4 << 20, most_bytes_for_kind(Kind::CardGeometry, base, true)),
+            Some(4 << 20)
+        );
+        // Other kinds stay at the configured 16 MiB pool size under auto_4gb.
+        assert_eq!(heap_bytes_for_kind(Kind::Card, base, true), base);
+        assert_eq!(heap_bytes_for_kind(Kind::CardRayTracing, base, true), base);
+        assert_eq!(heap_bytes_for_kind(Kind::CardGeometry, base, false), base);
+        // A full 4 MiB chunk fills a 4 MiB heap cleanly and frees it back to empty.
+        let mut f = Free::first_taken(4 << 20, 4 << 20);
+        assert_eq!(f.bytes, 0);
+        assert!(!f.empty(4 << 20));
+        assert_eq!(f.fit(STEP), None);
+        f.give_back(0, 4 << 20);
+        assert!(f.empty(4 << 20));
+    }
+
+    #[test]
+    fn best_fit_prefers_small_hole_over_1mb_hole() {
+        let mut f = Free::first_taken(16 << 20, 16 << 20);
+        // Create a 1 MiB hole at offset 0 and a 64 KiB hole at offset 2 MiB.
+        f.give_back(0, 1 << 20);
+        f.give_back(2 << 20, 64 << 10);
+        // A 64 KiB RT structure allocation must pick the 64 KiB hole, leaving the 1 MiB hole intact.
+        let (at, n) = f.fit(64 << 10).unwrap();
+        assert_eq!((at, n), (2 << 20, 64 << 10));
+        f.take(at, n, 64 << 10);
+        assert_eq!(f.fit(1 << 20), Some((0, 1 << 20)));
     }
 }

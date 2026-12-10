@@ -78,6 +78,16 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+/// Shorter idle window under `LARP_AUTO_4GB` so freed chunks return to heaps 4x faster.
+const IDLE_4GB_US: u64 = 500_000;
+
+fn idle_us_for(auto_4gb: bool) -> u64 {
+    if auto_4gb { IDLE_4GB_US } else { IDLE_US }
+}
+
+fn idle_us() -> u64 {
+    idle_us_for(crate::host::auto_4gb())
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -514,8 +524,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let idle_limit = idle_us();
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + idle_limit > now {
                 break;
             }
             idle.pop_front();
@@ -671,5 +682,11 @@ mod span_tests {
     fn overflowing_span_end_saturates_at_buffer_end() {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+
+    #[test]
+    fn idle_window_is_500ms_on_4gb_and_2s_otherwise() {
+        assert_eq!(super::idle_us_for(true), 500_000);
+        assert_eq!(super::idle_us_for(false), 2_000_000);
     }
 }

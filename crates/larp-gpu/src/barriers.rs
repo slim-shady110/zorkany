@@ -377,7 +377,12 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
         return;
     }
     match list.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(list7) => record(&list7, &[], barriers),
+        Ok(list7) => {
+            let on_compute = crate::queues::async_compute()
+                && unsafe { list7.GetType() }
+                    == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            record(&list7, on_compute, &[], barriers);
+        }
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     }
 }
@@ -989,7 +994,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    record(&list.list7, list.compute, &[wait.global()], &[]);
 }
 
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
@@ -1049,25 +1054,25 @@ fn compute_layout(layout: u32) -> u32 {
 
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
-fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
-    let on_compute = crate::queues::async_compute()
-        && unsafe { list7.GetType() }
-            == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+fn record(list7: &ID3D12GraphicsCommandList7, on_compute: bool, globals: &[Global], textures: &[Texture]) {
     if on_compute {
-        let g: Vec<Global> = globals
-            .iter()
-            .map(|b| {
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<(Vec<Global>, Vec<Texture>)> = const {
+                std::cell::RefCell::new((Vec::new(), Vec::new()))
+            };
+        }
+        SCRATCH.with_borrow_mut(|(g, t)| {
+            g.clear();
+            g.extend(globals.iter().map(|b| {
                 let sb = compute_sync(b.sync[0]);
                 let sa = compute_sync(b.sync[1]);
                 Global {
                     sync: [sb, sa],
                     access: [compute_access(b.access[0], sb), compute_access(b.access[1], sa)],
                 }
-            })
-            .collect();
-        let t: Vec<Texture> = textures
-            .iter()
-            .map(|b| {
+            }));
+            t.clear();
+            t.extend(textures.iter().map(|b| {
                 let sb = compute_sync(b.sync[0]);
                 let sa = compute_sync(b.sync[1]);
                 Texture {
@@ -1076,28 +1081,28 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
                     layout: [compute_layout(b.layout[0]), compute_layout(b.layout[1])],
                     ..*b
                 }
-            })
-            .collect();
-        let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
-        let mut count = 0;
-        if !g.is_empty() {
-            groups[count] = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_GLOBAL,
-                NumBarriers: g.len() as u32,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g.as_ptr().cast() },
-            };
-            count += 1;
-        }
-        if !t.is_empty() {
-            groups[count] = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_TEXTURE,
-                NumBarriers: t.len() as u32,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: t.as_ptr().cast() },
-            };
-            count += 1;
-        }
-        // SAFETY: an open compute list; `g` and `t` outlive the call.
-        unsafe { list7.Barrier(&groups[..count]) };
+            }));
+            let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
+            let mut count = 0;
+            if !g.is_empty() {
+                groups[count] = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_GLOBAL,
+                    NumBarriers: g.len() as u32,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g.as_ptr().cast() },
+                };
+                count += 1;
+            }
+            if !t.is_empty() {
+                groups[count] = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_TEXTURE,
+                    NumBarriers: t.len() as u32,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: t.as_ptr().cast() },
+                };
+                count += 1;
+            }
+            // SAFETY: an open compute list; `g` and `t` outlive the call.
+            unsafe { list7.Barrier(&groups[..count]) };
+        });
         return;
     }
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
@@ -1169,7 +1174,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
+            record(&list.list7, list.compute, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1210,7 +1215,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    record(&list.list7, &[FULL], &[]);
+    record(&list.list7, list.compute, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -1220,7 +1225,11 @@ pub(crate) fn sync_wait(list: &HostList) {
 /// `ID3D12GraphicsCommandList7` if that fails (the host device's lists
 /// have the interface, `crate::host` `enhanced_barriers`).
 pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
-    record(&list.cast()?, &[FULL], &[]);
+    let list7: ID3D12GraphicsCommandList7 = list.cast()?;
+    let on_compute = crate::queues::async_compute()
+        && unsafe { list7.GetType() }
+            == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    record(&list7, on_compute, &[FULL], &[]);
     Ok(())
 }
 

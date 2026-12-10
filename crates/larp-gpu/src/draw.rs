@@ -364,6 +364,9 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 pub(crate) struct State {
     hud_radar_group: u8,
     pipeline: usize,
+    /// Cached resolved host pipeline for `pipeline` (invalidated on `set_pipeline` and `clear`).
+    /// Never caches `None`, so async-compiled pipelines resolve as soon as they finish.
+    resolved_pipeline: Option<std::sync::Arc<HostPipeline>>,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -778,12 +781,13 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    viewed: Vec<(u32, ResourceType)>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -792,6 +796,7 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        viewed.reuse();
     }
 }
 
@@ -2356,6 +2361,7 @@ impl State {
         let State {
             hud_radar_group,
             pipeline,
+            resolved_pipeline,
             heaps,
             graphics,
             compute,
@@ -2416,6 +2422,7 @@ impl State {
         }
         *hud_radar_group = 0;
         *pipeline = 0;
+        *resolved_pipeline = None;
         *heaps = [0; 2];
         graphics.reuse();
         compute.reuse();
@@ -2536,6 +2543,7 @@ impl State {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+        self.resolved_pipeline = None;
         // A pipeline set puts its own sample mask back on the four pixels of
         // the quad.
         #[cfg(feature = "diagnostics")]
@@ -3143,12 +3151,26 @@ impl State {
         self.prepare_for(list, indexed, false)
     }
 
+    /// Resolves `self.pipeline`, returning the cached `Arc<HostPipeline>` on
+    /// repeated draws with the same pipeline without re-locking `PIPELINES`.
+    /// Returns `None` if the pipeline is skipped or not yet compiled.
+    #[inline]
+    fn resolve_pipeline(&mut self) -> Option<std::sync::Arc<HostPipeline>> {
+        if let Some(p) = &self.resolved_pipeline {
+            return Some(p.clone());
+        }
+        let handle = self.pipeline as This;
+        if crate::pipeline::is_skipped(handle) {
+            return None;
+        }
+        let p = crate::pipeline::host_pipeline(handle)?;
+        self.resolved_pipeline = Some(p.clone());
+        Some(p)
+    }
+
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
-        if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
-        }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.resolve_pipeline() else {
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -3484,9 +3506,11 @@ impl State {
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
-                    let listed = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    let listed = if u.root == RootType::Table {
+                        made.iter().find(|m| m.0 == u.slot)
+                    } else {
+                        None
+                    };
                     values[u.index as usize] = match listed {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
@@ -4271,36 +4295,42 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
-        if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
-            return;
-        }
-        // The console's structure builder never runs (`crate::bvh`): reached only with its
-        // calls not hooked.
-        if crate::pipeline::is_builder(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-            once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
-            #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_why_of(
-                self.pipeline as This,
-                "a stage of the console's ray-tracing structure builder, which never runs".to_owned(),
-            );
-            return;
-        }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            once!(
-                pipeline = format_args!("{:#x}", self.pipeline),
-                "dispatch: dropped, no host pipeline"
-            );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            {
+        let p = if let Some(p) = &self.resolved_pipeline {
+            p.clone()
+        } else {
+            if crate::pipeline::is_skipped(self.pipeline as This) {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
                 crate::pipeline::note_drop(self.pipeline as This);
-                self.list_dropped_roots([x, y, z]);
+                return;
             }
-            return;
+            // The console's structure builder never runs (`crate::bvh`): reached only with its
+            // calls not hooked.
+            if crate::pipeline::is_builder(self.pipeline as This) {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
+                #[cfg(feature = "diagnostics")]
+                crate::pipeline::note_why_of(
+                    self.pipeline as This,
+                    "a stage of the console's ray-tracing structure builder, which never runs".to_owned(),
+                );
+                return;
+            }
+            let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+                once!(
+                    pipeline = format_args!("{:#x}", self.pipeline),
+                    "dispatch: dropped, no host pipeline"
+                );
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                {
+                    crate::pipeline::note_drop(self.pipeline as This);
+                    self.list_dropped_roots([x, y, z]);
+                }
+                return;
+            };
+            self.resolved_pipeline = Some(p.clone());
+            p
         };
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
@@ -5279,13 +5309,15 @@ impl State {
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
+        let mut viewed = std::mem::take(&mut self.scratch.viewed);
         words.clear();
         starts.clear();
-        let lists = (&mut words, &mut starts, &mut selected);
+        let lists = (&mut words, &mut starts, &mut selected, &mut viewed);
         let handle = self.stage_lists(list, t, plan, compute, made, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
+        self.scratch.viewed = viewed;
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
@@ -5316,7 +5348,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
-        (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+        (words, starts, selected, viewed): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>, &mut Vec<(u32, ResourceType)>),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5431,15 +5463,19 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(u32::from(k))
-                })
-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+            viewed.clear();
+            if !built.bytes.is_empty() {
+                viewed.extend(
+                    built
+                        .bytes
+                        .iter()
+                        .filter(|&&k| {
+                            let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                            (table_plan.every_slot || slot) && reads.has(u32::from(k))
+                        })
+                        .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))),
+                );
+            }
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -5478,7 +5514,7 @@ impl State {
                 if table_plan.every_slot {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for (k, kind) in viewed {
+                for &(k, kind) in viewed.iter() {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
@@ -6596,6 +6632,9 @@ impl State {
     /// Whether the bound pipeline completes rectangles itself, in the
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
+        if let Some(p) = &self.resolved_pipeline {
+            return p.rects;
+        }
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
     }
 
@@ -6890,14 +6929,25 @@ impl State {
         count: Option<u64>,
     ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
-        if crate::pipeline::is_skipped(self.pipeline as This) {
-            #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
-            return false;
-        }
-        if crate::pipeline::is_builder(self.pipeline as This) {
-            return false;
-        }
+        let p = if let Some(p) = &self.resolved_pipeline {
+            p.clone()
+        } else {
+            if crate::pipeline::is_skipped(self.pipeline as This) {
+                #[cfg(feature = "diagnostics")]
+                crate::pipeline::note_drop(self.pipeline as This);
+                return false;
+            }
+            if crate::pipeline::is_builder(self.pipeline as This) {
+                return false;
+            }
+            let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+                #[cfg(feature = "diagnostics")]
+                crate::pipeline::note_drop(self.pipeline as This);
+                return false;
+            };
+            self.resolved_pipeline = Some(p.clone());
+            p
+        };
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
@@ -6910,11 +6960,6 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
-            return false;
-        };
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the

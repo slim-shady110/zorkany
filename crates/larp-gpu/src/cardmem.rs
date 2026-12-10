@@ -134,7 +134,7 @@ impl Figures {
 const MARGIN_LEAST: u64 = 256 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
-const RESERVE_LEAST_4GB: u64 = 128 << 20;
+const RESERVE_LEAST_4GB: u64 = 64 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
 
 /// How long figures are held when no frame begins (a load).

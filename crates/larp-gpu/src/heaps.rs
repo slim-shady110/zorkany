@@ -110,15 +110,23 @@ fn heap_bytes() -> u64 {
 /// free holes inside a 16 MiB heap.
 const GEOMETRY_4GB_HEAP_BYTES: u64 = 4 << 20;
 
+/// Heap size for `Kind::Card` and `Kind::CardRayTracing` under `LARP_AUTO_4GB`:
+/// 8 MiB to cut tail waste across placed buffer heaps without fragmenting
+/// 8 MiB max pieces.
+const CARD_4GB_HEAP_BYTES: u64 = 8 << 20;
+
 /// Heap block size for `kind` given the configured pool `base_heap_bytes`
-/// (`LARP_BUFFER_HEAP_MB`) and `auto_4gb` flag. Only `Kind::CardGeometry`
-/// shrinks to 4 MiB on 4 GB cards; `Kind::Card`, `Kind::CardRayTracing`, and
-/// PC kinds keep `base_heap_bytes`.
+/// (`LARP_BUFFER_HEAP_MB`) and `auto_4gb` flag. Under `auto_4gb`,
+/// `Kind::CardGeometry` uses 4 MiB and `Kind::Card` / `Kind::CardRayTracing`
+/// use 8 MiB; PC kinds keep `base_heap_bytes`.
 fn heap_bytes_for_kind(kind: Kind, base_heap_bytes: u64, auto_4gb: bool) -> u64 {
-    if auto_4gb && kind == Kind::CardGeometry {
-        GEOMETRY_4GB_HEAP_BYTES
-    } else {
-        base_heap_bytes
+    if !auto_4gb {
+        return base_heap_bytes;
+    }
+    match kind {
+        Kind::CardGeometry => GEOMETRY_4GB_HEAP_BYTES,
+        Kind::Card | Kind::CardRayTracing => base_heap_bytes.min(CARD_4GB_HEAP_BYTES),
+        _ => base_heap_bytes,
     }
 }
 
@@ -758,10 +766,13 @@ mod tests {
             piece_len_up_to(4 << 20, most_bytes_for_kind(Kind::CardGeometry, base, true)),
             Some(4 << 20)
         );
-        // Other kinds stay at the configured 16 MiB pool size under auto_4gb.
-        assert_eq!(heap_bytes_for_kind(Kind::Card, base, true), base);
-        assert_eq!(heap_bytes_for_kind(Kind::CardRayTracing, base, true), base);
+        // Card and CardRayTracing shrink to 8 MiB under auto_4gb; PC kinds and non-4GB stay at base.
+        assert_eq!(heap_bytes_for_kind(Kind::Card, base, true), 8 << 20);
+        assert_eq!(heap_bytes_for_kind(Kind::CardRayTracing, base, true), 8 << 20);
+        assert_eq!(heap_bytes_for_kind(Kind::Upload, base, true), base);
         assert_eq!(heap_bytes_for_kind(Kind::CardGeometry, base, false), base);
+        assert_eq!(heap_bytes_for_kind(Kind::Card, base, false), base);
+        assert_eq!(heap_bytes_for_kind(Kind::CardRayTracing, base, false), base);
         // A full 4 MiB chunk fills a 4 MiB heap cleanly and frees it back to empty.
         let mut f = Free::first_taken(4 << 20, 4 << 20);
         assert_eq!(f.bytes, 0);

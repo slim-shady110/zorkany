@@ -5,8 +5,8 @@
 param(
     [switch]$Intro,
     [switch]$SeriesX,
-    [int]$StreamBudget = 3200,
-    [int]$CardBudget = 2050,
+    [int]$StreamBudget = 3977,
+    [int]$CardBudget = 2800,
     [int]$FrameRate = 30
 )
 $ErrorActionPreference = 'Stop'
@@ -34,6 +34,17 @@ if ((Test-Path -LiteralPath $srcD3D12) -and -not (Test-Path -LiteralPath $dstD3D
 
 # Clean inherited LARP_* variables, then apply the Zorkany-Larp 4 GB profile cleanly
 Get-ChildItem env:LARP_* -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item "env:$($_.Name)" }
+
+# Verified Run 49/50 A/B winner (exp/async-compute): true D3D12_COMMAND_LIST_TYPE_COMPUTE queue
+$env:LARP_ASYNC_COMPUTE      = '1'
+# Rank 1 recording-thread CPU speedup (per-list weak shadow-copy memo cache; registered in RUNTIME_ONLY):
+$env:LARP_COPY_MEMO          = '1'
+# Hidden-gem CPU tuning pass (all 5 registered in RUNTIME_ONLY; zero visual/VRAM loss):
+$env:LARP_DESCRIPTOR_STRIPES = '2'
+$env:LARP_SUBRENDER_WORKERS  = '6'
+$env:LARP_WAIT_SPIN_US       = '50'
+$env:LARP_GUARD_HOT          = '10'
+$env:LARP_XMA_PRIORITY       = '0'
 
 $env:LARP_CACHE_DIR = Join-Path $runtimeDir 'cache'
 $env:LARP_DATA_DIR  = Join-Path $runtimeDir 'data'
@@ -72,12 +83,12 @@ $env:LARP_MESH_WARM              = '1'
 # Faster DirectStorage BCPack texture decompression (AVX2, zero VRAM cost):
 $env:LARP_BCPACK_AVX2            = '1'
 
-# Flicker/eviction toggles kept OFF:
+# Flicker/eviction toggles kept OFF (Experiment #2: LARP_FAST_GUARD left unset so it defaults ON;
+# Experiment #4: LARP_TEXTURE_AT_CACHE=1 + LARP_PACK_SMALL=1):
 $env:LARP_TEXTURE_SUPERSEDED     = '0'
-$env:LARP_TEXTURE_AT_CACHE       = '0'
-$env:LARP_FAST_GUARD             = '0'
+$env:LARP_TEXTURE_AT_CACHE       = '1'
 $env:LARP_TAKE_BLOCKS            = '0'
-$env:LARP_PACK_SMALL             = '0'
+$env:LARP_PACK_SMALL             = '1'
 $env:LARP_SEND_MOST_MB           = '0'
 
 # --- Opt-in flags (unset) ---

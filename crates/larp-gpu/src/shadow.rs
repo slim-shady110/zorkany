@@ -502,6 +502,20 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
+/// Quick check whether any card-backed shadow copy currently has dirty ranges
+/// queued for upload (`Host::card_before` empty-case fast path).
+pub(crate) fn has_card_dirty() -> bool {
+    let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    carded.iter().any(|weak| {
+        weak.upgrade().is_some_and(|shadow| {
+            shadow
+                .card
+                .as_ref()
+                .is_some_and(|c| !c.dirty.lock().unwrap_or_else(|e| e.into_inner()).is_empty())
+        })
+    })
+}
+
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());

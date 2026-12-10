@@ -462,6 +462,19 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    // PGO Phase 1 (`scripts\build-pgo-3050.ps1 instrument`): flush LLVM profile
+    // data before TerminateProcess skips atexit handlers.
+    #[allow(unexpected_cfgs)]
+    #[cfg(larp_pgo_gen)]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: LLVM profile runtime writer takes no arguments and is safe to
+        // call at shutdown right before TerminateProcess.
+        let failed = unsafe { __llvm_profile_write_file() };
+        tracing::info!(failed, "pgo: profile written on shutdown (0 = ok)");
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
